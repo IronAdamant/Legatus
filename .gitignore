@@ -1,0 +1,6 @@
+/target/
+.legatus/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

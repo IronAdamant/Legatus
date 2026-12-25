@@ -1,0 +1,27 @@
+# Legatus: standalone pure-std Rust stratified 3-tier cross-model headless
+# dispatcher and Lethal-Trifecta sandbox runner (Backend #19, lead-only).
+[package]
+name = "legatus"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+license = "MIT"
+publish = false
+description = "Pure-std zero-dependency Rust stratified cross-model headless dispatcher and Lethal-Trifecta sandbox runner."
+readme = "README.md"
+autobins = false
+default-run = "legatus"
+
+[dependencies]
+
+[dev-dependencies]
+
+[build-dependencies]
+
+[[bin]]
+name = "legatus"
+path = "src/main.rs"
+
+[[bin]]
+name = "legatus-mcp"
+path = "src/bin/legatus-mcp.rs"
