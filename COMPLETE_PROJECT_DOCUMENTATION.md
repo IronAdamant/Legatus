@@ -16,6 +16,7 @@ Updated: 2026-12-25 (`v0.2.10` — Embedded `Velum v0.3.6` core subset sync).
 | Path | Purpose | Deps | Wiki Link |
 | :--- | :--- | :--- | :--- |
 | `README.md` | Plain-English overview, CLI/MCP quickstart, zero-dep guarantee, standalone vs. Mem-Harness lead-only integration. | None | [index.md](wiki-local/index.md) |
+| `CHANGELOG.md` | Release changelog summarizing v0.1.0 features, Velum v0.3.6 alignment, and adversarial QA hardening. | None | [v0.2.10.md](wiki-local/versions/v0.2.10.md) |
 | `COMPLETE_PROJECT_DOCUMENTATION.md` | Master file inventory and modularity contract (`<500` LOC, 1 primary type per file). | None | [index.md](wiki-local/index.md) |
 | `LLM_Development.md` | Append-only chronological development log and phase table. | None | [v0.2.0.md](wiki-local/versions/v0.2.0.md) |
 | `wiki-local/spec-project.md` | Phase 0.0 engineering spec: 3-tier stratified delegation, 4 Lethal-Trifecta envelopes, env scrubbing + ephemeral `HOME`, EDR-safe staging, `Stdio::null()`, watchdog tree-kill, NDJSON `stream-json`, Zero-Reuse ratchet, CLI/MCP contracts, acceptance criteria. | None | [spec-project.md](wiki-local/spec-project.md) |
