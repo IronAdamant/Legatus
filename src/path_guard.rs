@@ -126,10 +126,7 @@ pub fn read_regular_file_bounded(
         ));
     }
     if !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing non-regular {label} '{}'",
-            path.display()
-        ));
+        return Err(format!("refusing non-regular {label} '{}'", path.display()));
     }
     let f = fs::File::open(path)
         .map_err(|e| format!("failed opening {label} '{}': {e}", path.display()))?;
@@ -238,9 +235,7 @@ pub fn validate_ledger_path(path: &Path, label: &str) -> Result<(), String> {
             ));
         }
         if anc == path && !meta.file_type().is_file() && !meta.is_dir() {
-            return Err(format!(
-                "refusing non-regular {label} path '{raw}'"
-            ));
+            return Err(format!("refusing non-regular {label} path '{raw}'"));
         }
         if !checked_canon {
             checked_canon = true;

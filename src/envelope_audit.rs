@@ -357,9 +357,9 @@ fn audit_security_sections(doc: &JsonValue, preset: &str) -> Result<(), Envelope
                         .filter_map(JsonValue::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .collect();
-                    let denies_exec = deny_strs
-                        .iter()
-                        .any(|s| s.contains("bash") || s.contains("run_command") || s.contains("shell"));
+                    let denies_exec = deny_strs.iter().any(|s| {
+                        s.contains("bash") || s.contains("run_command") || s.contains("shell")
+                    });
                     let denies_write = deny_strs
                         .iter()
                         .any(|s| s.contains("write") || s.contains("edit"));
@@ -380,18 +380,19 @@ fn audit_security_sections(doc: &JsonValue, preset: &str) -> Result<(), Envelope
     }
 
     let has_add_dirs = scan.perm_host.as_deref() == Some("additionalDirectories");
-    let has_mcp_servers = [Some(doc), mcp, perms]
-        .into_iter()
-        .flatten()
-        .try_fold(false, |acc, c| {
-            let s1 = audit_mcp_servers(get_ci(c, "mcpServers")?, "mcpServers")?;
-            let s2 = audit_mcp_servers(get_ci(c, "mcp_servers")?, "mcp_servers")?;
-            let all = matches!(
-                get_ci(c, "enableAllProjectMcpServers")?,
-                Some(JsonValue::Bool(true))
-            );
-            Ok::<bool, EnvelopeError>(acc || s1 || s2 || all)
-        })?;
+    let has_mcp_servers =
+        [Some(doc), mcp, perms]
+            .into_iter()
+            .flatten()
+            .try_fold(false, |acc, c| {
+                let s1 = audit_mcp_servers(get_ci(c, "mcpServers")?, "mcpServers")?;
+                let s2 = audit_mcp_servers(get_ci(c, "mcp_servers")?, "mcp_servers")?;
+                let all = matches!(
+                    get_ci(c, "enableAllProjectMcpServers")?,
+                    Some(JsonValue::Bool(true))
+                );
+                Ok::<bool, EnvelopeError>(acc || s1 || s2 || all)
+            })?;
 
     if preset.eq_ignore_ascii_case("readonly") {
         if let Some(m) = weakened_mode {

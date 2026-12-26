@@ -1,25 +1,37 @@
 # Legatus
 
-**Standalone, zero-dependency Rust stratified 3-tier cross-model headless dispatcher and Lethal-Trifecta sandbox runner.**
+**Run headless AI helper agents in locked-down permission sandboxes so web-browsing helpers can never touch your local files, credentials, or shell.**
 
-> **Status:** `v0.1.0` implemented, verified, and installed (`pure-std` Rust `1.83.0`, `#![forbid(unsafe_code)]`, zero external crates, `Cargo.lock` = 1 package `legatus`). See [COMPLETE_PROJECT_DOCUMENTATION.md](COMPLETE_PROJECT_DOCUMENTATION.md) and [wiki-local/spec-project.md](wiki-local/spec-project.md).
+> **Status (`v0.1.0`):** Complete, pure-`std` Rust (`legatus` CLI + lead-only `legatus-mcp` stdio server), `#![forbid(unsafe_code)]`, zero external crates, verified against `Velum v0.3.6`. See [COMPLETE_PROJECT_DOCUMENTATION.md](COMPLETE_PROJECT_DOCUMENTATION.md) and [wiki-local/spec-project.md](wiki-local/spec-project.md).
 
 ---
 
-## Why It Matters (Plain English)
+## What It Does (Plain English)
 
-Think of **Legatus** (*Latin: "delegated envoy under strict mandate"*) like a **sealed diplomatic courier dispatch office that sends every specialized envoy out with only the exact credentials, permissions, and time budget their mandate requires — and never hands a web scout the keys to your vault**:
+Think of **Legatus** (*Latin: "delegated envoy under strict mandate"*) as a **sealed dispatch desk that gives every helper agent only the exact permissions, model tier, and time limit its job needs**:
 
-- **Breaks the Lethal Trifecta mechanically:** A single agent that can read untrusted web pages, read private local files, and run shell commands turns any prompt-injected webpage into a full compromise. Legatus launches every headless worker with a pre-rolled least-privilege `--settings` envelope (`web-ro`, `readonly`, `verify-ro`, `readwrite`) — where `web-ro` hard-denies local read, local write, shell exec, and MCP bridges.
-- **Scrubs secrets from the child environment:** Clears inherited host variables via `Command::env_clear()` and provisions an isolated ephemeral `HOME`/`USERPROFILE` scratch directory so workers cannot read `~/.ssh`, `~/.aws`, `~/.config`, `AWS_*`, `GITHUB_TOKEN`, or `SSH_AUTH_SOCK`.
-- **Stratified 3-tier model routing (`forager != thinker`, `Critic >= Producer`):** Keeps exploratory noise on disposable Tier 2 leaves (fast cloud or presence-gated local Nemotron/Ollama with automatic cloud fallback on `NEMOTRON_UNAVAILABLE`), reserves frontier Tier 1 models for writers/analysts/critics, and enforces explicit full model IDs.
-- **EDR-safe, hang-proof, and fail-closed:** Stages multi-line or security prompts into untracked temp/handoff files (zero sensitive text in `argv`), closes child `stdin` at the OS level (`Stdio::null()`), enforces watchdog timeouts with process-tree cleanup, verifies structured `{"event":"result",...}` NDJSON output (never trusting exit `0` alone), confirms read-only workers left `git status` untouched, and enforces the Zero-Reuse failed-session ratchet.
+- **Separates web access from local secrets:** Giving one agent untrusted web access, local file reads, and shell execution at the same time (the "Lethal Trifecta") makes prompt-injection attacks dangerous. Legatus launches each worker with a strict permission profile (`web-ro`, `readonly`, `verify-ro`, `readwrite`)—so `web-ro` helpers can fetch docs while being hard-blocked from reading/writing local files, running shell commands, or calling local MCP tools.
+- **Strips secrets before launch:** Clears inherited environment variables and starts each worker with a fresh temporary `HOME`/`USERPROFILE` so it cannot see `~/.ssh`, `~/.aws`, `~/.config`, `GITHUB_TOKEN`, or `SSH_AUTH_SOCK`.
+- **Routes work across model tiers cleanly:** Sends noisy research or test runs to fast/local Tier 2 models (with automatic cloud failover if a local model server is offline) while keeping Tier 1 frontier models for design, coding, and code review—enforcing `Critic >= Producer` and explicit model IDs.
+- **Hang-proof and fail-closed:** Passes long prompts via untracked temp files (never exposing prompt text on the command line), closes child `stdin`, kills runaway process trees on timeout, verifies structured JSON output instead of trusting exit code `0`, confirms read-only workers left `git status` clean, and refuses to resume failed sessions.
 
-### Everyday Examples
+### Common Workflows
 
-- **Dispatching a web-foraging leaf safely:** Run `legatus run --host agy --role forager --envelope web-ro --model <explicit-id> --prompt-file .swarmwork/handoffs/web-research.md --timeout-secs 120 --json` so the worker can fetch docs with zero local filesystem, shell, or credential access.
-- **Running a local-model tester with automatic cloud failover:** Run `legatus run --host local --fallback-host agy --role tester --envelope verify-ro --model <explicit-id> --prompt-file .swarmwork/handoffs/test.md --json` — if local Ollama/Nemotron returns `UNAVAILABLE`, Legatus fails over cleanly and logs the fallback in JSON.
-- **Auditing permission envelopes before dispatch:** Run `legatus envelope render --envelope web-ro --host agy --json` to inspect the exact deny/allow rules applied to a child worker.
+- **Send a web scout with zero local access:** `legatus run --host agy --role forager --envelope web-ro --model <explicit-id> --prompt-file .swarmwork/handoffs/web-research.md --timeout-secs 120 --json`
+- **Run a local-model test worker with cloud failover:** `legatus run --host local --fallback-host agy --role tester --envelope verify-ro --model <explicit-id> --prompt-file .swarmwork/handoffs/test.md --json`
+- **Inspect the exact permission rules before running:** `legatus envelope render --envelope web-ro --host agy --json`
+
+### Install from Source
+
+Requires Rust `1.83+` (zero external dependencies):
+
+```sh
+git clone https://github.com/IronAdamant/Legatus && cd Legatus
+cargo install --path . --locked   # installs `legatus` and `legatus-mcp`
+legatus ready --json
+```
+
+> Everything below this line is the **Technical Reference**.
 
 ---
 
@@ -103,7 +115,7 @@ Legatus is a strictly **pure-`std` Rust** binary (`rust-toolchain.toml` pinned t
 
 ## Documentation Map
 
-- [COMPLETE_PROJECT_DOCUMENTATION.md](COMPLETE_PROJECT_DOCUMENTATION.md) — Full file and planned module inventory.
+- [COMPLETE_PROJECT_DOCUMENTATION.md](COMPLETE_PROJECT_DOCUMENTATION.md) — Full file and module inventory.
 - [LLM_Development.md](LLM_Development.md) — Chronological development log and phase tracker.
 - [wiki-local/index.md](wiki-local/index.md) — Architecture diagram and complete wiki navigation.
 - [wiki-local/spec-project.md](wiki-local/spec-project.md) — Full Phase 0.0 engineering specification.
