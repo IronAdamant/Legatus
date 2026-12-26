@@ -13,7 +13,7 @@
 
 If you give a single AI assistant access to the internet, your local files, and your terminal all at once, one malicious webpage can trick the AI into reading your private keys or running harmful commands.
 
-**Legatus** (*Latin for "envoy sent with strict orders"*) prevents that by splitting work into separate, locked-down helper runs—giving each helper *only* the exact permissions it needs for its one task, and nothing else.
+**Legatus** (*Latin for "envoy sent with strict orders"*) prevents that by splitting work into separate, permission-restricted helper runs—giving each helper *only* the exact permissions it needs for its one task, and nothing else.
 
 Think of Legatus as a **strict security desk for AI helpers**:
 
@@ -26,7 +26,7 @@ Think of Legatus as a **strict security desk for AI helpers**:
 
 ## How to Use It (Plain-English Guide)
 
-Legatus works **completely on its own** from your terminal whenever you want to launch a sandboxed AI helper (using `agy`, `claude`, or a local model server you already have installed). It does not require [Mem-Harness](https://github.com/IronAdamant/Mem-Harness), though if you use Mem-Harness it plugs in automatically as a coordinator-only tool.
+Legatus works **completely on its own** from your terminal whenever you want to launch a permission-locked AI helper (using `agy`, `claude`, or a local model server you already have installed). It does not require [Mem-Harness](https://github.com/IronAdamant/Mem-Harness), though if you use Mem-Harness it plugs in automatically as a coordinator-only tool.
 
 ### 1. Install It
 
@@ -84,7 +84,7 @@ Legatus **never** downloads or installs AI runtimes on its own—it reports hone
 
 ## Curious for More?
 
-- **[AGENTS.md](AGENTS.md)** — Full technical reference for AI coding agents and curious engineers (every CLI flag, lead-only MCP contract, 3-tier routing rules, sandbox permission rules, sub-agent env guards, exit codes, and suite integration).
+- **[AGENTS.md](AGENTS.md)** — Full technical reference for AI coding agents and curious engineers (every CLI flag, lead-only MCP contract, 3-tier routing rules, permission envelope rules, sub-agent env guards, exit codes, and suite integration).
 - **[COMPLETE_PROJECT_DOCUMENTATION.md](COMPLETE_PROJECT_DOCUMENTATION.md)** — File-by-file inventory of the codebase.
 - **[wiki-local/index.md](wiki-local/index.md)** — Architecture overview and detailed internal notes.
 - **[wiki-local/spec-project.md](wiki-local/spec-project.md)** — Original engineering specification.
