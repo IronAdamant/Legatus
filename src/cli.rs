@@ -7,7 +7,6 @@
 //! - Delegates worker dispatch to [`DispatchCoordinator::dispatch`] and applies
 //!   compact-by-default output shaping via `velum::compact`.
 
-use std::fs;
 use std::path::PathBuf;
 
 use crate::dispatcher::{refusal_json, DispatchCoordinator, DispatchParams};
@@ -117,7 +116,31 @@ fn run_ready_cmd(args: &[String]) -> CliOutcome {
                 stderr: String::new(),
             }
         }
-        Err(e) => policy_out(&e.to_string()),
+        Err(e) => {
+            if json_mode {
+                let detail = RunLedger::scrub_text(&e.to_string());
+                let mut env = crate::velum::health::ReadyEnvelope::new(
+                    "legatus",
+                    LEGATUS_VERSION,
+                    crate::velum::health::HealthState::Error,
+                    detail.clone(),
+                )
+                .with_state("error")
+                .to_json();
+                env.set_key("schema_version", JsonValue::Int(1));
+                env.set_key("status", JsonValue::Str("policy_refused".to_string()));
+                env.set_key("resumable", JsonValue::Bool(false));
+                env.set_key("detail", JsonValue::Str(detail.clone()));
+                env.set_key("error", JsonValue::Str(detail));
+                CliOutcome {
+                    exit_code: 1,
+                    stdout: format!("{}\n", env.to_json_string()),
+                    stderr: String::new(),
+                }
+            } else {
+                policy_out(&e.to_string())
+            }
+        }
     }
 }
 
@@ -314,9 +337,9 @@ fn run_envelope_validate(args: &[String]) -> CliOutcome {
     if let Err(msg) = validate_input_file_path(&path, "--file") {
         return policy_out(&msg);
     }
-    let raw = match fs::read_to_string(&path) {
+    let raw = match crate::path_guard::read_regular_file_bounded(&path, "--file", 1024 * 1024) {
         Ok(s) => s,
-        Err(e) => return usage_err(&format!("failed reading '{}': {e}", path.display())),
+        Err(e) => return policy_out(&e),
     };
     match PermissionEnvelope::validate_json(&raw) {
         Ok(v) => ok_out(format!("{}\n", v.to_json().to_json_string())),
@@ -389,10 +412,13 @@ fn run_runs_cmd(args: &[String]) -> CliOutcome {
     if let Err(e) = ledger.validate_paths() {
         return policy_out(&e.to_string());
     }
-    let (health, total, _) = ledger.inspect_health();
+    let (health, total, detail) = ledger.inspect_health();
+    if health == crate::velum::health::HealthState::Error {
+        return policy_out(&detail);
+    }
     let runs = match ledger.read_recent(limit) {
         Ok(r) => r,
-        Err(e) => return usage_err(&e.to_string()),
+        Err(e) => return policy_out(&e.to_string()),
     };
     let shaped = shape_json_items(
         vec![

@@ -8,7 +8,6 @@
 //! single auditable code path.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::envelope::EnvelopePreset;
@@ -27,7 +26,10 @@ const SUBAGENT_BOOL_ENV_VARS: &[&str] = &[
     "HARNESS_SUBAGENT",
     "CLAUDE_SUBAGENT",
     "CLAUDE_CODE_SUBAGENT",
+    "CLAUDE_AGENT_ID",
     "AGY_SUBAGENT",
+    "AGY_SUBAGENT_ID",
+    "SUBAGENT_ID",
     "SWARM_WORKER",
     "SUBAGENT_SESSION",
     "IS_SUBAGENT",
@@ -51,6 +53,11 @@ pub fn detect_subagent_env_pairs(pairs: &[(String, String)]) -> Option<String> {
         let val_lo = trimmed.to_ascii_lowercase();
         if SUBAGENT_BOOL_ENV_VARS.contains(&key_up.as_str())
             && !matches!(val_lo.as_str(), "0" | "false" | "no" | "off")
+        {
+            return Some(k.clone());
+        }
+        if key_up == "MEM_HARNESS_AGENT_ID"
+            && !matches!(val_lo.as_str(), "main" | "lead" | "coordinator")
         {
             return Some(k.clone());
         }
@@ -377,16 +384,12 @@ fn load_prompt(
     if let Some(p) = file {
         let safe_path =
             WorktreeGuard::ensure_within_root(root, p).map_err(|e| (1, "policy_refused", e))?;
-        return fs::read_to_string(&safe_path).map_err(|e| {
-            (
-                2,
-                "usage_error",
-                format!(
-                    "failed reading --prompt-file '{}': {e}",
-                    safe_path.display()
-                ),
-            )
-        });
+        return crate::path_guard::read_regular_file_bounded(
+            &safe_path,
+            "--prompt-file",
+            4 * 1024 * 1024,
+        )
+        .map_err(|e| (1, "policy_refused", e));
     }
     text.map(str::to_string).ok_or_else(|| {
         (

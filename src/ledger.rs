@@ -388,6 +388,11 @@ impl RunLedger {
         Ok(all)
     }
 
+    /// Returns the path to `runs.jsonl`.
+    pub fn runs_file_path(&self) -> &Path {
+        &self.runs_file
+    }
+
     /// Computes unambiguous 5-state `HealthState` for the `runs.jsonl` store without writing disk.
     pub fn inspect_health(&self) -> (HealthState, usize, String) {
         if let Err(e) = self.validate_paths() {
@@ -439,13 +444,25 @@ impl RunLedger {
     }
 
     fn read_all(&self) -> Result<Vec<JsonValue>, LedgerError> {
-        let content =
-            fs::read_to_string(&self.runs_file).map_err(|e| LedgerError::Io(e.to_string()))?;
+        const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_LEDGER_LINE_BYTES: usize = 1024 * 1024;
+        let content = crate::path_guard::read_regular_file_bounded(
+            &self.runs_file,
+            "runs.jsonl",
+            MAX_LEDGER_BYTES,
+        )
+        .map_err(LedgerError::Io)?;
         let mut out = Vec::new();
         for (idx, raw) in content.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() {
                 continue;
+            }
+            if line.len() > MAX_LEDGER_LINE_BYTES {
+                return Err(LedgerError::CorruptedLedger(format!(
+                    "line {}: exceeds maximum line length ({MAX_LEDGER_LINE_BYTES} bytes)",
+                    idx + 1
+                )));
             }
             let val = JsonValue::parse(line)
                 .map_err(|e| LedgerError::CorruptedLedger(format!("line {}: {e}", idx + 1)))?;
@@ -500,7 +517,15 @@ impl LedgerLock {
                     return Ok(Self(lock_path));
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::metadata(&lock_path) {
+                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                        if meta.file_type().is_symlink()
+                            || crate::path_guard::is_reparse_point(&meta)
+                        {
+                            return Err(LedgerError::Io(format!(
+                                "refusing symlink or reparse lock path '{}'",
+                                lock_path.display()
+                            )));
+                        }
                         if let Ok(age) = meta.modified().and_then(|m| {
                             SystemTime::now()
                                 .duration_since(m)

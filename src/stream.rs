@@ -85,7 +85,8 @@ impl StreamResultParser {
         }
 
         let mut events: Vec<JsonValue> = Vec::new();
-        let mut last_result: Option<JsonValue> = None;
+        let mut result_event: Option<(usize, JsonValue)> = None;
+        let mut saw_error_event = false;
 
         for (idx, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim();
@@ -105,13 +106,27 @@ impl StreamResultParser {
                     detail: "NDJSON line must be a JSON object".to_string(),
                 });
             }
-            if val.get("event").and_then(JsonValue::as_str) == Some("result") {
-                last_result = Some(val.clone());
+            if result_event.is_some() {
+                return Err(StreamError::MalformedLine {
+                    line_no: idx + 1,
+                    detail: "unexpected event after terminal result frame".to_string(),
+                });
+            }
+            let ev_name = val.get("event").and_then(JsonValue::as_str);
+            if ev_name == Some("result") {
+                result_event = Some((idx + 1, val.clone()));
+            } else if ev_name == Some("error")
+                || val
+                    .get("status")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("error"))
+            {
+                saw_error_event = true;
             }
             events.push(val);
         }
 
-        let result_event = last_result.ok_or(StreamError::MissingResultEvent)?;
+        let (result_line_no, result_event) = result_event.ok_or(StreamError::MissingResultEvent)?;
         let status_label = result_event
             .get("status")
             .and_then(JsonValue::as_str)
@@ -120,6 +135,12 @@ impl StreamResultParser {
             .to_ascii_lowercase();
 
         let status_ok = match status_label.as_str() {
+            "ok" if saw_error_event => {
+                return Err(StreamError::MalformedLine {
+                    line_no: result_line_no,
+                    detail: "stream reported an error event prior to ok result frame".to_string(),
+                });
+            }
             "ok" => true,
             "error" => false,
             other => return Err(StreamError::InvalidResultStatus(other.to_string())),

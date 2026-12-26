@@ -235,12 +235,14 @@ impl SandboxedRunner {
             ("LEGATUS_ROLE".into(), req.role.clone()),
         ]);
 
-        let check_ro = req.envelope.preset.is_read_only() && !req.skip_git_integrity;
-        let before_git = if check_ro {
-            Some(
+        let check_integrity = !req.skip_git_integrity;
+        let runs_file = ledger.map(|l| l.runs_file_path());
+        let before_git = if check_integrity {
+            Some((
                 WorktreeGuard::git_status_short(&req.project_root)
                     .map_err(SandboxError::GitIntegrityFailed)?,
-            )
+                WorktreeGuard::capture_sensitive_digests(&req.project_root, runs_file),
+            ))
         } else {
             None
         };
@@ -279,10 +281,24 @@ impl SandboxedRunner {
         )?;
 
         outcome.worktree_clean_verified = match before_git {
-            Some(ref before) => {
-                let after = WorktreeGuard::git_status_short(&req.project_root)
+            Some((ref before_status, (ref before_digests, ref before_runs))) => {
+                let after_status = WorktreeGuard::git_status_short(&req.project_root)
                     .map_err(SandboxError::GitIntegrityFailed)?;
-                before == &after
+                let (after_digests, _) =
+                    WorktreeGuard::capture_sensitive_digests(&req.project_root, None);
+                let runs_ok = WorktreeGuard::verify_runs_file_untampered(before_runs, runs_file);
+                if before_digests != &after_digests || !runs_ok {
+                    false
+                } else if req.envelope.preset.is_read_only() {
+                    before_status == &after_status
+                } else {
+                    WorktreeGuard::verify_write_set_confined(
+                        &req.project_root,
+                        before_status,
+                        &after_status,
+                        &req.envelope.write_set,
+                    )
+                }
             }
             None => true,
         };
@@ -385,6 +401,9 @@ fn spawn_and_watch(
     let (stderr, err_eof) = ProcessWatchdog::finish_pipe(stderr_cap, drain_until);
     if !out_eof || !err_eof {
         timed_out = true;
+        ProcessWatchdog::kill_process_tree(pid, None);
+    } else {
+        #[cfg(unix)]
         ProcessWatchdog::kill_process_tree(pid, None);
     }
 

@@ -108,6 +108,45 @@ pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     }
 }
 
+/// Reads a regular, non-symlink file up to `max_bytes` bytes (rejecting FIFOs,
+/// sockets, devices, directories, symlinks, and oversized inputs).
+pub fn read_regular_file_bounded(
+    path: &Path,
+    label: &str,
+    max_bytes: u64,
+) -> Result<String, String> {
+    use std::io::Read;
+    validate_input_file_path(path, label)?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed inspecting {label} '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        return Err(format!(
+            "refusing symlink/reparse {label} '{}'",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular {label} '{}'",
+            path.display()
+        ));
+    }
+    let f = fs::File::open(path)
+        .map_err(|e| format!("failed opening {label} '{}': {e}", path.display()))?;
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed reading {label} '{}': {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "{label} '{}' exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("{label} '{}' is not valid UTF-8: {e}", path.display()))
+}
+
 /// Validates a host input file path before opening/reading so device paths cannot hang.
 pub fn validate_input_file_path(path: &Path, label: &str) -> Result<(), String> {
     let raw = path.to_string_lossy();
@@ -196,6 +235,11 @@ pub fn validate_ledger_path(path: &Path, label: &str) -> Result<(), String> {
             return Err(format!(
                 "refusing symlink/reparse ancestor '{}' for {label}: '{raw}'",
                 anc.display()
+            ));
+        }
+        if anc == path && !meta.file_type().is_file() && !meta.is_dir() {
+            return Err(format!(
+                "refusing non-regular {label} path '{raw}'"
             ));
         }
         if !checked_canon {

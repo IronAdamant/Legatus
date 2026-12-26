@@ -51,11 +51,27 @@ fn has_word(list: &str, needle: &str) -> bool {
     list.split_whitespace().any(|w| w == needle)
 }
 
+const MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
+const COMMAND_EXEC_SETTINGS_KEYS: &[&str] = &[
+    "apikeyhelper",
+    "awsauthrefresh",
+    "awscredentialexport",
+    "otelheadershelper",
+    "statusline",
+    "filesuggestion",
+];
+
 impl EnvelopeAuditor {
     /// Audits an arbitrary `--settings` JSON document for banned bypass flags (including
     /// decoded `\uXXXX` escapes), Lethal Trifecta violations, schema/type bypasses,
     /// dangerous hooks/env/mcpServers, and read-only preset violations.
     pub fn audit(raw: &str) -> Result<EnvelopeValidation, EnvelopeError> {
+        if raw.len() > MAX_ENVELOPE_BYTES {
+            return Err(EnvelopeError::InvalidJson(format!(
+                "envelope exceeds maximum allowed size ({} > {MAX_ENVELOPE_BYTES} bytes)",
+                raw.len()
+            )));
+        }
         PermissionEnvelope::check_text_banned(raw)?;
         let doc = JsonValue::parse(raw).map_err(|e| EnvelopeError::InvalidJson(e.to_string()))?;
         if doc.as_object().is_none() {
@@ -110,6 +126,13 @@ fn audit_decoded_banned(val: &JsonValue) -> Result<(), EnvelopeError> {
             for (k, v) in entries {
                 PermissionEnvelope::check_text_banned(k)?;
                 let kl = k.trim().to_ascii_lowercase();
+                if COMMAND_EXEC_SETTINGS_KEYS.contains(&kl.as_str())
+                    && !matches!(v, JsonValue::Null | JsonValue::Bool(false))
+                {
+                    return Err(EnvelopeError::LethalTrifectaViolation(format!(
+                        "envelope forbids command-executing settings key '{k}'"
+                    )));
+                }
                 if matches!(kl.as_str(), "mode" | "defaultmode") {
                     match v.as_str() {
                         Some(m) => {
@@ -160,44 +183,121 @@ fn audit_write_set_field(doc: &JsonValue) -> Result<(), EnvelopeError> {
     Ok(())
 }
 
+fn get_ci<'a>(obj: &'a JsonValue, key: &str) -> Result<Option<&'a JsonValue>, EnvelopeError> {
+    let Some(entries) = obj.as_object() else {
+        return Ok(None);
+    };
+    let mut found: Option<&JsonValue> = None;
+    for (k, v) in entries {
+        if k.trim().eq_ignore_ascii_case(key) {
+            if found.is_some() {
+                return Err(EnvelopeError::InvalidJson(format!(
+                    "duplicate case-colliding key '{key}'"
+                )));
+            }
+            found = Some(v);
+        }
+    }
+    Ok(found)
+}
+
 fn audit_security_sections(doc: &JsonValue, preset: &str) -> Result<(), EnvelopeError> {
-    let perms = require_opt_object(doc.get("permissions"), "permissions")?;
-    let caps = require_opt_object(doc.get("capabilities"), "capabilities")?;
-    let mcp = require_opt_object(doc.get("mcp"), "mcp")?;
+    let perms = require_opt_object(get_ci(doc, "permissions")?, "permissions")?;
+    let caps = require_opt_object(get_ci(doc, "capabilities")?, "capabilities")?;
+    let mcp = require_opt_object(get_ci(doc, "mcp")?, "mcp")?;
 
     let mut scan = AllowScan::default();
     for container in [perms, Some(doc)].into_iter().flatten() {
-        for key in ["allow", "allowedTools", "allowed_tools", "tools"] {
-            if let Some(val) = container.get(key) {
+        for key in ["allow", "allowedTools", "allowed_tools", "tools", "ask"] {
+            if let Some(val) = get_ci(container, key)? {
                 audit_allow_value(key, val, &mut scan)?;
             }
         }
-    }
-
-    let mut mcp_active = mcp.is_some_and(|m| {
-        m.get("enabled")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false)
-            || m.get("policy")
-                .and_then(JsonValue::as_str)
-                .is_some_and(|p| !p.trim().eq_ignore_ascii_case("deny"))
-    });
-    for container in [Some(doc), mcp, perms].into_iter().flatten() {
-        for key in ["mcpServers", "mcp_servers"] {
-            if audit_mcp_servers(container.get(key), key)? {
-                mcp_active = true;
+        if let Some(add_dirs) = get_ci(container, "additionalDirectories")? {
+            match add_dirs {
+                JsonValue::Null => {}
+                JsonValue::Array(arr) if arr.is_empty() => {}
+                JsonValue::Array(_) => {
+                    scan.perm_host
+                        .get_or_insert_with(|| "additionalDirectories".into());
+                }
+                _ => {
+                    return Err(EnvelopeError::InvalidJson(
+                        "'additionalDirectories' must be an array".into(),
+                    ));
+                }
             }
         }
     }
 
-    let has_hooks = audit_hooks(doc.get("hooks"))?
+    let mut mcp_active = if let Some(m) = mcp {
+        let enabled = match get_ci(m, "enabled")? {
+            None | Some(JsonValue::Null) => false,
+            Some(JsonValue::Bool(b)) => *b,
+            Some(_) => {
+                return Err(EnvelopeError::LethalTrifectaViolation(
+                    "'mcp.enabled' must be a boolean".into(),
+                ));
+            }
+        };
+        let policy_open = get_ci(m, "policy")?
+            .and_then(JsonValue::as_str)
+            .is_some_and(|p| !p.trim().eq_ignore_ascii_case("deny"));
+        enabled || policy_open
+    } else {
+        false
+    };
+    for container in [Some(doc), mcp, perms].into_iter().flatten() {
+        for key in ["mcpServers", "mcp_servers"] {
+            if audit_mcp_servers(get_ci(container, key)?, key)? {
+                mcp_active = true;
+            }
+        }
+        match get_ci(container, "enableAllProjectMcpServers")? {
+            None | Some(JsonValue::Null) | Some(JsonValue::Bool(false)) => {}
+            Some(JsonValue::Bool(true)) => mcp_active = true,
+            Some(_) => {
+                return Err(EnvelopeError::LethalTrifectaViolation(
+                    "'enableAllProjectMcpServers' must be a boolean".into(),
+                ));
+            }
+        }
+        for key in ["enabledMcpjsonServers", "allowedMcpTools"] {
+            if let Some(v) = get_ci(container, key)? {
+                match v {
+                    JsonValue::Null => {}
+                    JsonValue::Array(arr) if arr.is_empty() => {}
+                    JsonValue::Array(_) => mcp_active = true,
+                    _ => {
+                        return Err(EnvelopeError::InvalidJson(format!(
+                            "'{key}' must be an array"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut weakened_mode: Option<&str> = None;
+    for container in [perms, Some(doc)].into_iter().flatten() {
+        for k in ["defaultMode", "mode"] {
+            if let Some(m) = get_ci(container, k)?.and_then(JsonValue::as_str) {
+                let ml = m.trim().to_ascii_lowercase();
+                if matches!(ml.as_str(), "acceptedits" | "dontask") {
+                    weakened_mode = Some(m);
+                }
+            }
+        }
+    }
+
+    let has_hooks = audit_hooks(get_ci(doc, "hooks")?)?
         || perms
-            .map(|p| audit_hooks(p.get("hooks")))
+            .map(|p| get_ci(p, "hooks").and_then(audit_hooks))
             .transpose()?
             .unwrap_or(false);
-    let has_env = audit_env_section(doc.get("env"))?
+    let has_env = audit_env_section(get_ci(doc, "env")?)?
         || perms
-            .map(|p| audit_env_section(p.get("env")))
+            .map(|p| get_ci(p, "env").and_then(audit_env_section))
             .transpose()?
             .unwrap_or(false);
 
@@ -207,6 +307,11 @@ fn audit_security_sections(doc: &JsonValue, preset: &str) -> Result<(), Envelope
     let any_host = scan.perm_host.is_some() || cap_host || mcp_active || has_hooks || has_env;
 
     if any_web {
+        if let Some(m) = weakened_mode {
+            return Err(EnvelopeError::LethalTrifectaViolation(format!(
+                "web-capable envelope forbids weakened permission mode '{m}'"
+            )));
+        }
         if any_host {
             let detail = match scan.perm_host {
                 Some(tool) => format!(
@@ -225,14 +330,80 @@ fn audit_security_sections(doc: &JsonValue, preset: &str) -> Result<(), Envelope
                 "web-capable envelope allows non-allowlisted tool '{unknown}'"
             )));
         }
-        if preset.eq_ignore_ascii_case("web-ro") && caps_present && !cap_web {
-            return Err(EnvelopeError::LethalTrifectaViolation(
-                "web-ro must declare web_fetch=true and hard-deny all host capabilities".into(),
-            ));
+        if preset.eq_ignore_ascii_case("web-ro") {
+            if caps_present && !cap_web {
+                return Err(EnvelopeError::LethalTrifectaViolation(
+                    "web-ro must declare web_fetch=true and hard-deny all host capabilities".into(),
+                ));
+            }
+            if let Some(p) = perms {
+                let has_nonempty_allow = get_ci(p, "allow")?
+                    .and_then(JsonValue::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                let deny_val = get_ci(p, "deny")?;
+                if deny_val.is_some() || !has_nonempty_allow {
+                    let Some(deny) = deny_val.and_then(JsonValue::as_array) else {
+                        return Err(EnvelopeError::LethalTrifectaViolation(
+                            "web-ro permissions without a web-only allowlist must declare a non-empty 'deny' array".into(),
+                        ));
+                    };
+                    if deny.is_empty() {
+                        return Err(EnvelopeError::LethalTrifectaViolation(
+                            "web-ro permissions.deny cannot be empty".into(),
+                        ));
+                    }
+                    let deny_strs: Vec<String> = deny
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                    let denies_exec = deny_strs
+                        .iter()
+                        .any(|s| s.contains("bash") || s.contains("run_command") || s.contains("shell"));
+                    let denies_write = deny_strs
+                        .iter()
+                        .any(|s| s.contains("write") || s.contains("edit"));
+                    let denies_read = deny_strs.iter().any(|s| {
+                        s == "read"
+                            || s.starts_with("read(")
+                            || s.contains("read_file")
+                            || s.contains("view_file")
+                    });
+                    if !(denies_exec && denies_write && denies_read) {
+                        return Err(EnvelopeError::LethalTrifectaViolation(
+                            "web-ro permissions.deny must explicitly deny local read, write, and shell execution".into(),
+                        ));
+                    }
+                }
+            }
         }
     }
 
+    let has_add_dirs = scan.perm_host.as_deref() == Some("additionalDirectories");
+    let has_mcp_servers = [Some(doc), mcp, perms]
+        .into_iter()
+        .flatten()
+        .try_fold(false, |acc, c| {
+            let s1 = audit_mcp_servers(get_ci(c, "mcpServers")?, "mcpServers")?;
+            let s2 = audit_mcp_servers(get_ci(c, "mcp_servers")?, "mcp_servers")?;
+            let all = matches!(
+                get_ci(c, "enableAllProjectMcpServers")?,
+                Some(JsonValue::Bool(true))
+            );
+            Ok::<bool, EnvelopeError>(acc || s1 || s2 || all)
+        })?;
+
     if preset.eq_ignore_ascii_case("readonly") {
+        if let Some(m) = weakened_mode {
+            return Err(EnvelopeError::LethalTrifectaViolation(format!(
+                "readonly envelope forbids weakened permission mode '{m}'"
+            )));
+        }
+        if has_add_dirs || has_mcp_servers {
+            return Err(EnvelopeError::LethalTrifectaViolation(
+                "readonly envelope forbids mcpServers, enableAllProjectMcpServers, or additionalDirectories".into(),
+            ));
+        }
         if let Some(bad) = scan.perm_write.or(scan.perm_exec).or(scan.perm_subagent) {
             return Err(EnvelopeError::LethalTrifectaViolation(format!(
                 "readonly envelope forbids write/exec/subagent tool '{bad}'"
@@ -245,6 +416,16 @@ fn audit_security_sections(doc: &JsonValue, preset: &str) -> Result<(), Envelope
             ));
         }
     } else if preset.eq_ignore_ascii_case("verify-ro") {
+        if let Some(m) = weakened_mode {
+            return Err(EnvelopeError::LethalTrifectaViolation(format!(
+                "verify-ro envelope forbids weakened permission mode '{m}'"
+            )));
+        }
+        if has_add_dirs || has_mcp_servers {
+            return Err(EnvelopeError::LethalTrifectaViolation(
+                "verify-ro envelope forbids mcpServers, enableAllProjectMcpServers, or additionalDirectories".into(),
+            ));
+        }
         if let Some(bad) = scan.perm_write.or(scan.perm_subagent) {
             return Err(EnvelopeError::LethalTrifectaViolation(format!(
                 "verify-ro envelope forbids write/subagent tool '{bad}'"
@@ -256,6 +437,13 @@ fn audit_security_sections(doc: &JsonValue, preset: &str) -> Result<(), Envelope
                     .into(),
             ));
         }
+    }
+    let perms_nonempty = perms.is_some_and(|p| p.as_object().is_some_and(|m| !m.is_empty()));
+    let caps_nonempty = caps.is_some_and(|c| c.as_object().is_some_and(|m| !m.is_empty()));
+    if !perms_nonempty && !caps_nonempty {
+        return Err(EnvelopeError::InvalidJson(
+            "envelope must declare a non-empty 'permissions' or 'capabilities' object".into(),
+        ));
     }
     Ok(())
 }

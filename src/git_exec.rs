@@ -20,6 +20,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use crate::path_guard::is_reparse_point;
 use crate::ready::AdapterProbe;
 use crate::sandbox_proc::ProcessWatchdog;

@@ -305,8 +305,14 @@ impl StratifiedRouter {
             )));
         }
         if trimmed.len() < 6
+            || trimmed.starts_with(['/', '.'])
+            || trimmed.ends_with('/')
+            || trimmed.contains("..")
             || !trimmed.contains(['-', '/', ':', '.'])
             || !trimmed.chars().any(|c| c.is_ascii_digit())
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
         {
             return Err(RoutingError::AmbiguousModelId(format!(
                 "'{trimmed}' is not an explicit full versioned model ID"

@@ -125,8 +125,13 @@ impl ProcessWatchdog {
         #[cfg(unix)]
         {
             let pgid = format!("-{pid}");
-            let mut cmd = Command::new("kill");
-            cmd.args(["-KILL", &pgid]);
+            let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
+                "/bin/kill"
+            } else {
+                "/usr/bin/kill"
+            };
+            let mut cmd = Command::new(kill_bin);
+            cmd.env_clear().args(["-KILL", &pgid]);
             let _ = run_kill_helper_bounded(cmd, Duration::from_millis(500));
         }
         if let Some(c) = child {

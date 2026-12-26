@@ -90,11 +90,11 @@ impl WorktreeGuard {
         self.temp_worktree.as_ref().map(|(_, p)| p.clone())
     }
 
-    /// Captures deterministic `git --no-optional-locks status --short --untracked-files=all`.
+    /// Captures deterministic `git --no-optional-locks status --short --untracked-files=all --ignored`.
     pub fn git_status_short(project_root: &Path) -> Result<String, String> {
         let out = GitExec::run_repo(
             project_root,
-            &["status", "--short", "--untracked-files=all"],
+            &["status", "--short", "--untracked-files=all", "--ignored"],
             Duration::from_secs(10),
             1024 * 1024,
         )?;
@@ -113,7 +113,8 @@ impl WorktreeGuard {
                 let path = line.get(3..).unwrap_or("").trim().trim_matches('"');
                 !matches!(
                     path,
-                    ".legatus/vigil-groups.jsonl"
+                    ".legatus/"
+                        | ".legatus/vigil-groups.jsonl"
                         | ".legatus/vigil-groups.jsonl.lock"
                         | ".legatus/runs.jsonl"
                         | ".legatus/runs.jsonl.lock"
@@ -121,6 +122,170 @@ impl WorktreeGuard {
             })
             .collect();
         Ok(filtered.join("\n"))
+    }
+
+    /// Captures cryptographic digests of `.git/config` and `.git/hooks/*` plus
+    /// the raw byte prefix of `runs_file` so workers cannot tamper with git hooks,
+    /// config, or the Zero-Reuse ledger while concurrent Legatus runs remain safe.
+    pub fn capture_sensitive_digests(
+        project_root: &Path,
+        runs_file: Option<&Path>,
+    ) -> (Vec<(String, String)>, Vec<u8>) {
+        use crate::velum::crypto::sha256_hex;
+        let mut out = Vec::new();
+        let hash_file = |p: &Path| -> String {
+            match fs::symlink_metadata(p) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    let tgt = fs::read_link(p)
+                        .map(|t| t.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    format!("symlink:{tgt}")
+                }
+                Ok(m) if m.file_type().is_file() => {
+                    let bytes = fs::read(p).unwrap_or_default();
+                    format!("file:{}", sha256_hex(&bytes))
+                }
+                Ok(_) => "nonfile".to_string(),
+                Err(_) => "absent".to_string(),
+            }
+        };
+        let git_dir = project_root.join(".git");
+        let cfg_p = git_dir.join("config");
+        out.push((".git/config".to_string(), hash_file(&cfg_p)));
+        let hooks_dir = git_dir.join("hooks");
+        if let Ok(rd) = fs::read_dir(&hooks_dir) {
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for hp in entries {
+                if let Some(name) = hp.file_name().and_then(|s| s.to_str()) {
+                    out.push((format!(".git/hooks/{name}"), hash_file(&hp)));
+                }
+            }
+        }
+        let runs_bytes = runs_file
+            .and_then(|rf| {
+                let m = fs::symlink_metadata(rf).ok()?;
+                (m.file_type().is_file() && !m.file_type().is_symlink())
+                    .then(|| fs::read(rf).ok())
+                    .flatten()
+            })
+            .unwrap_or_default();
+        (out, runs_bytes)
+    }
+
+    /// Verifies that `runs_file` was never overwritten, truncated, symlinked, or
+    /// appended with forged entries (allowing only strict Legatus `RunRecord` appends
+    /// from concurrent Legatus processes).
+    pub fn verify_runs_file_untampered(before_bytes: &[u8], runs_file: Option<&Path>) -> bool {
+        let Some(rf) = runs_file else {
+            return true;
+        };
+        let after_bytes = match fs::symlink_metadata(rf) {
+            Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => return false,
+            Ok(_) => match fs::read(rf) {
+                Ok(b) => b,
+                Err(_) => return false,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return false,
+        };
+        if !after_bytes.starts_with(before_bytes) {
+            return false;
+        }
+        let suffix = &after_bytes[before_bytes.len()..];
+        if suffix.is_empty() {
+            return true;
+        }
+        let Ok(text) = std::str::from_utf8(suffix) else {
+            return false;
+        };
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Ok(v) = crate::velum::json::JsonValue::parse(line) else {
+                return false;
+            };
+            let run_id_ok = v
+                .get("run_id")
+                .and_then(crate::velum::json::JsonValue::as_str)
+                .is_some_and(|id| {
+                    id.starts_with("leg-")
+                        && id.len() == 20
+                        && id[4..].bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            let fields_ok = v.get("session_id").is_some()
+                && v.get("envelope").is_some()
+                && v.get("effective_host").is_some()
+                && v.get("tier").is_some()
+                && v.get("timestamp_unix_ms").is_some()
+                && v.get("stream_result_verified").is_some()
+                && v.get("worktree_clean_verified").is_some()
+                && v.get("argv_edr_clean").is_some()
+                && v.get("env_scrubbed").is_some();
+            if !(run_id_ok && fields_ok) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Verifies that a `readwrite` worker only modified paths inside `write_set` and
+    /// introduced zero symlinks or out-of-set mutations.
+    pub fn verify_write_set_confined(
+        project_root: &Path,
+        before_status: &str,
+        after_status: &str,
+        write_set: &[String],
+    ) -> bool {
+        use std::collections::BTreeSet;
+        let norm = |p: &str| -> String {
+            let s = p.trim().trim_matches('"').replace('\\', "/");
+            let s = s.strip_prefix("./").unwrap_or(&s).trim_end_matches('/');
+            if cfg!(any(windows, target_os = "macos")) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_string()
+            }
+        };
+        let allowed: BTreeSet<String> = write_set.iter().map(|s| norm(s)).collect();
+        let before_lines: BTreeSet<&str> = before_status.lines().collect();
+        let after_lines: BTreeSet<&str> = after_status.lines().collect();
+        let mut changed_paths: BTreeSet<String> = BTreeSet::new();
+        for line in before_lines.symmetric_difference(&after_lines) {
+            let body = line.get(3..).unwrap_or("").trim();
+            if body.is_empty() {
+                continue;
+            }
+            if let Some((a, b)) = body.split_once(" -> ") {
+                changed_paths.insert(a.trim().trim_matches('"').to_string());
+                changed_paths.insert(b.trim().trim_matches('"').to_string());
+            } else {
+                changed_paths.insert(body.trim_matches('"').to_string());
+            }
+        }
+        for raw_p in &changed_paths {
+            let np = norm(raw_p);
+            let permitted = allowed
+                .iter()
+                .any(|a| np == *a || np.starts_with(&format!("{a}/")));
+            if !permitted {
+                return false;
+            }
+            let full = project_root.join(raw_p);
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+        }
+        // Also ensure no write_set entry itself was replaced with a symlink.
+        for ws in write_set {
+            let full = project_root.join(ws);
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Returns `true` when `HEAD` is detached in `project_root`.
@@ -148,6 +313,20 @@ impl WorktreeGuard {
         } else {
             project_root.join(candidate)
         };
+        if let Ok(meta) = fs::symlink_metadata(&joined) {
+            if meta.file_type().is_symlink() || crate::path_guard::is_reparse_point(&meta) {
+                return Err(format!(
+                    "refusing symlink prompt file '{}'",
+                    candidate.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular prompt file '{}'",
+                    candidate.display()
+                ));
+            }
+        }
         let canon_root = fs::canonicalize(project_root)
             .map(|p| strip_verbatim_prefix(&p))
             .map_err(|e| format!("failed canonicalizing project_root: {e}"))?;
