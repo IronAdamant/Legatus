@@ -3,7 +3,7 @@
 [![CI](https://github.com/IronAdamant/Legatus/actions/workflows/ci.yml/badge.svg)](https://github.com/IronAdamant/Legatus/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Run AI helpers in locked-down sandboxes—so an assistant browsing the web can never read your private files, steal passwords, or run commands on your computer.**
+**Run AI helpers with strict, job-specific permission rules and a clean temporary environment—so a web-research helper isn't given access to your files, keys, or terminal.**
 
 > **Want the deep technical details or using this with an AI coding tool?** Jump straight to [AGENTS.md](AGENTS.md) for exact command flags, security guarantees, schemas, and integration specs.
 
@@ -17,9 +17,9 @@ If you give a single AI assistant access to the internet, your local files, and 
 
 Think of Legatus as a **strict security desk for AI helpers**:
 
-- **Separates web browsing from your computer:** A helper assigned to look up documentation (`web-ro`) can browse the web, while being hard-blocked from reading your files, editing code, or running commands. A helper assigned to read code (`readonly`) can inspect files, while being blocked from editing or browsing the web.
-- **Hides your passwords and keys automatically:** Before launching any helper, Legatus hides your computer's saved settings and passwords and gives the helper an empty temporary home folder—so it cannot see your SSH keys, cloud credentials, or personal config files unless you explicitly allow one specific API key.
-- **Matches the right AI model to the job:** Sends simple, noisy work (like web searches or test runs) to fast or local AI models—automatically falling back to a cloud model if a local server isn't running—while reserving stronger models for writing and reviewing code.
+- **Separates web browsing from your computer:** A helper assigned to look up documentation (`web-ro`) gets permission rules that allow web search/fetch while denying file, edit, and shell tools (and starts inside an empty temporary folder). A helper assigned to read code (`readonly`) gets rules that deny editing and web access. *(Tool blocks are passed to `agy`/`claude` via `--settings` and enforced by the host CLI; Legatus itself enforces the cleared environment, empty temp home, and post-run workspace integrity checks.)*
+- **Clears your environment and home folder automatically:** Before launching any helper, Legatus clears inherited environment variables (dropping SSH agents, cloud tokens, and other secrets) and gives the helper an empty temporary home folder—so your SSH keys, cloud credentials, and personal configs aren't sitting where it looks. By default, only the selected host's own model API key (`ANTIGRAVITY_API_KEY`, `ANTHROPIC_API_KEY`, or `LOCAL_MODEL_API_KEY`) is passed through so the CLI can authenticate, or you can pick one allowlisted key with `--auth-env`.
+- **Keeps simple jobs off the strongest models:** Enforces role and tier rules that keep simple, noisy work (like web searches or test runs) off frontier models—with explicit local-to-cloud fallback (`--fallback-host` + `--fallback-model`) if a local server isn't running—while reserving stronger models for writing and reviewing code.
 - **Never hangs and never trusts guesswork:** Enforces strict time limits, shuts down stuck background processes cleanly, verifies structured completion output instead of blindly trusting a "finished" status, double-checks that read-only helpers didn't touch your project files, and blocks reusing failed sessions.
 
 ---
@@ -77,7 +77,7 @@ Legatus **never** downloads or installs AI runtimes on its own—it reports hone
 
 - **Helpers cannot spawn their own helpers endlessly:** Only the top-level coordinator can launch workers; sub-agent sessions are automatically blocked from calling `legatus` or `legatus-mcp`.
 - **Refuses vague model shortcuts:** Requires explicit model names instead of ambiguous aliases like `fast` or `latest` so you always know what actually ran.
-- **Protects your workspace:** Read-only runs verify your project stayed completely untouched afterward, and edit-permitted runs (`--envelope readwrite --write-set ...`) work inside an isolated temporary copy of your project.
+- **Protects your workspace:** Read-only runs verify your project stayed completely untouched afterward, and edit-permitted runs (`--envelope readwrite --write-set ...`) verify edits stay inside the allowed paths (running inside an isolated detached worktree for local-model runs).
 - **Zero outside dependencies:** Written purely with Rust's safe built-in standard library, verified automatically on Linux, macOS, and Windows.
 
 ---
