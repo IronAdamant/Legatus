@@ -49,6 +49,7 @@ Updated: 2026-12-25 (`v0.2.10` — Embedded `Velum v0.3.6` core subset sync).
 | `Cargo.toml` | Single-crate package `legatus` (`edition = "2021"`, `rust-version = "1.83"`, empty dep tables, binaries `legatus` and `legatus-mcp`). | `std` only | [libraries-external.md](wiki-local/libraries-external.md) |
 | `Cargo.lock` | Locked manifest containing strictly `1` package (`legatus`). | `Cargo.toml` | [libraries-external.md](wiki-local/libraries-external.md) |
 | `rust-toolchain.toml` | Pins Rust `1.83.0` toolchain. | None | [spec-project.md](wiki-local/spec-project.md) |
+| `.github/workflows/ci.yml` | 3-OS (`ubuntu-latest`, `macos-latest`, `windows-latest`) GitHub Actions CI running `fmt`, `clippy -D warnings`, `test --locked`, and `build --release --locked` on Rust `1.83.0`. | None | [spec-project.md](wiki-local/spec-project.md) |
 | `.gitignore` | Ignores `/target/`, `.legatus/`, and scratch artifacts. | None | [spec-project.md](wiki-local/spec-project.md) |
 | `LICENSE` | MIT licence text. | None | [spec-project.md](wiki-local/spec-project.md) |
 
