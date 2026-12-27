@@ -6,9 +6,11 @@
 //!   tools (works out-of-the-box on Arch Linux 6.x and Ubuntu kernels >= 5.13).
 //! - Restricts ONLY write/remove/make/refer/truncate filesystem flags while allowing
 //!   reads, executable libraries, TLS certs, and cloud APIs to function normally.
-//! - Builds the entire Landlock ruleset FD BEFORE `fork`, so `pre_exec` invokes
-//!   strictly async-signal-safe syscalls (`PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS`,
-//!   `landlock_restrict_self`, `close`) with zero parent-process restriction.
+//! - Builds the entire Landlock ruleset FD BEFORE `fork`. Writable directories keep
+//!   create/rename rights even when they contain denied children; those children are
+//!   remounted read-only in a private user/mount namespace (`linux_ns`) so `.git`
+//!   and `.sigillum` stay unwritable. `pre_exec` then applies `PR_SET_PDEATHSIG`,
+//!   `PR_SET_NO_NEW_PRIVS`, and `landlock_restrict_self`.
 
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -19,6 +21,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use crate::deny_placeholder::{materialize_missing_denied, remove_placeholders};
+use crate::linux_ns::{build_deny_mount_plan, enter_deny_mount_namespace};
 use crate::unix_signal::{exit_status_code, wait_interactive_child};
 use crate::{IsolationTier, KernelProbe, KernelSandboxSpec, SandboxSysError};
 
@@ -103,6 +107,7 @@ pub(crate) struct LinuxKernelChild {
     child: Child,
     inherit_stdio: bool,
     exited: bool,
+    placeholders: Vec<PathBuf>,
 }
 
 impl LinuxKernelChild {
@@ -154,7 +159,7 @@ impl LinuxKernelChild {
 
     pub fn kill_tree(&mut self) {
         if !self.inherit_stdio {
-            kill_unix_pgid(self.pid);
+            kill_unix_tree(self.pid);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -167,8 +172,9 @@ impl Drop for LinuxKernelChild {
         if !self.exited {
             self.kill_tree();
         } else if !self.inherit_stdio {
-            kill_unix_pgid(self.pid);
+            kill_unix_tree(self.pid);
         }
+        remove_placeholders(&self.placeholders);
     }
 }
 
@@ -288,6 +294,8 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
             let _ = add_path_rule(ruleset.0, Path::new("/dev/tty"), file_mask);
         }
 
+        let placeholders =
+            materialize_missing_denied(&spec.denied_write_paths, &spec.writable_paths);
         let denied: Vec<PathBuf> = spec
             .denied_write_paths
             .iter()
@@ -299,9 +307,22 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
             if !path.exists() {
                 continue;
             }
-            add_path_respecting_denies(ruleset.0, &path, &denied, dir_mask, file_mask, 0)?;
+            if denied.iter().any(|d| path == *d || path.starts_with(d)) {
+                continue;
+            }
+            let is_dir = fs::metadata(&path).is_ok_and(|m| m.is_dir());
+            let mask = if is_dir { dir_mask } else { file_mask };
+            if let Err(e) = add_path_rule(ruleset.0, &path, mask) {
+                remove_placeholders(&placeholders);
+                return Err(e);
+            }
         }
 
+        let mount_plan = build_deny_mount_plan(
+            &spec.writable_paths,
+            &spec.denied_write_paths,
+            &spec.denied_unlink_paths,
+        );
         let ruleset_fd = ruleset.0;
         let mut cmd = Command::new(&spec.binary);
         cmd.args(&spec.args).current_dir(&spec.cwd).env_clear();
@@ -323,11 +344,12 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
                 .stderr(Stdio::piped());
         }
 
-        // SAFETY: `pre_exec` invokes strictly async-signal-safe kernel syscalls on
-        // the already-opened `ruleset_fd`, without touching heap or Rust locks.
+        // SAFETY: `pre_exec` runs in the single-threaded post-fork child. It enters a
+        // private namespace, remounts denied paths, then applies Landlock on `ruleset_fd`.
         unsafe {
             cmd.pre_exec(move || {
                 let _ = prctl(PR_SET_PDEATHSIG, SIGKILL as CLong, 0, 0, 0);
+                enter_deny_mount_namespace(&mount_plan)?;
                 if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -339,9 +361,15 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
             });
         }
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| SandboxSysError::SpawnFailed(format!("landlock spawn failed: {e}")))?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                remove_placeholders(&placeholders);
+                return Err(SandboxSysError::SpawnFailed(format!(
+                    "landlock spawn failed: {e}"
+                )));
+            }
+        };
         drop(ruleset);
         let pid = child.id();
         Ok(LinuxKernelChild {
@@ -349,6 +377,7 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
             child,
             inherit_stdio: spec.inherit_stdio,
             exited: false,
+            placeholders,
         })
     }
 }
@@ -442,46 +471,66 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64"
-))]
-fn add_path_respecting_denies(
-    ruleset_fd: CInt,
-    path: &Path,
-    denied: &[PathBuf],
-    dir_mask: u64,
-    file_mask: u64,
-    depth: usize,
-) -> Result<(), SandboxSysError> {
-    if denied.iter().any(|d| path == d || path.starts_with(d)) {
-        return Ok(());
+fn kill_unix_tree(root: u32) {
+    // Process-group SIGKILL does not reliably reach descendants after the child
+    // enters a nested user namespace, so also SIGKILL every matching PID.
+    for pid in unix_tree_pids(root) {
+        kill_unix_pid(pid);
     }
-    let is_dir = fs::metadata(path).is_ok_and(|m| m.is_dir());
-    let contains_denied = is_dir && denied.iter().any(|d| d.exists() && d.starts_with(path));
-    if !contains_denied {
-        let mask = if is_dir { dir_mask } else { file_mask };
-        return add_path_rule(ruleset_fd, path, mask);
-    }
-    if depth >= 8 {
-        return Ok(());
-    }
-    if let Ok(entries) = fs::read_dir(path) {
-        for ent in entries.flatten() {
-            let child = canonicalize_best_effort(&ent.path());
-            add_path_respecting_denies(ruleset_fd, &child, denied, dir_mask, file_mask, depth + 1)?;
+    kill_unix_pgid(root);
+}
+
+fn unix_tree_pids(root: u32) -> Vec<u32> {
+    let mut found = vec![root];
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return found;
+    };
+    let mut stats = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if let Some((ppid, pgrp)) = read_proc_ppid_pgrp(pid) {
+            stats.push((pid, ppid, pgrp));
         }
     }
-    Ok(())
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(pid, ppid, pgrp) in &stats {
+            if !found.contains(&pid) && (found.contains(&ppid) || pgrp == root) {
+                found.push(pid);
+                changed = true;
+            }
+        }
+    }
+    found
+}
+
+fn read_proc_ppid_pgrp(pid: u32) -> Option<(u32, u32)> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = raw.rsplit_once(')')?.1;
+    let mut parts = rest.split_whitespace();
+    let _state = parts.next()?;
+    let ppid = parts.next()?.parse().ok()?;
+    let pgrp = parts.next()?.parse().ok()?;
+    Some((ppid, pgrp))
+}
+
+fn kill_unix_pid(pid: u32) {
+    let kill_bin = unix_kill_bin();
+    let _ = Command::new(kill_bin)
+        .env_clear()
+        .args(["-KILL", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn kill_unix_pgid(pid: u32) {
-    let kill_bin = if Path::new("/bin/kill").is_file() {
-        "/bin/kill"
-    } else {
-        "/usr/bin/kill"
-    };
+    let kill_bin = unix_kill_bin();
     let _ = Command::new(kill_bin)
         .env_clear()
         .args(["-KILL", &format!("-{pid}")])
@@ -489,4 +538,12 @@ fn kill_unix_pgid(pid: u32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+fn unix_kill_bin() -> &'static str {
+    if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else {
+        "/usr/bin/kill"
+    }
 }

@@ -188,3 +188,13 @@ Chronological, append-only engineering record for **Legatus** (Idea 2.5, Backend
 - Pulled macOS hardening wave (`4fa25f6`, `9c8602c`, `08ac7ea`: `policy.rs`, `policy_win.rs`, `seatbelt.rs`, `unix_signal.rs`, `ledger_lock.rs`, `wrap_deny.rs`, `wrap_env.rs`, `wrap_preset.rs`, and `Velum v0.3.7` sync) and verified all 9 updated suite repos on real Medium-IL Windows.
 - Fixed a Windows-specific SACL scoping bug caught during live `legatus wrap --preset agy,mem-harness --rw D:\Coding Projects\Legatus` testing from `D:\Coding Projects`: added zero-`unsafe` `is_under_any_win_path` in `crates/legatus-sandbox-sys/src/policy_win.rs` so `windows.rs::spawn` only applies Medium-IL `SetNamedSecurityInfoW` (and `EmptyAcl` on `Drop`) to `denied_write_paths` actually beneath `writable_paths` — never touching NTFS SACLs on unrelated sibling repos in `cwd` (which are already Medium-IL on Windows).
 - Synced `COMPLETE_PROJECT_DOCUMENTATION.md`, `CHANGELOG.md`, `wiki-local/index.md`, and `wiki-local/versions/v0.3.2.md`; verified 3-OS clippy, `limes` (`0` undocumented `unsafe`), `velum 0.3.7 embed-check`, and **129/129** Windows tests passing.
+
+---
+
+## 2026-12-27 — Linux wrap project-root create/rename/delete (`v0.3.3`)
+
+- Reproduced the Linux Git-repo bug: `legatus wrap --rw <project>` denied `touch`/`mkdir`/rename/delete directly in the project root, while editing existing root files and creating under `src/` still worked. `.git` writes stayed denied.
+- Root cause: Landlock path-beneath rights inherit to children, so the old ancestor split around existing `.git`/`.sigillum` could not both allow root creates and deny `.git`.
+- Fix: grant full writable-directory Landlock rights; remount denied children read-only in a private user/mount namespace (`linux_ns.rs`); restore the original uid; then apply Landlock. Missing denied paths are placeholder-fenced (`deny_placeholder.rs`) on Linux and Windows.
+- macOS Seatbelt already allowed root creates and denied `.git` by last-match regex, including when `.git` was absent. Windows Low-IL already allowed root creates; placeholders close the non-Git `.git` create gap.
+- Added `tests/wrap_root_write.rs` and documented the Linux user-namespace requirement plus placeholder caveat.

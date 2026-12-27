@@ -18,8 +18,12 @@ use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "linux", windows))]
+mod deny_placeholder;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod linux_ns;
 #[cfg(target_os = "macos")]
 mod macos;
 mod policy;

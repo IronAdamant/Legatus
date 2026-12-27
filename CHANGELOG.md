@@ -2,6 +2,12 @@
 
 All notable changes to **Legatus** (Stratified 3-Tier Cross-Model Headless Dispatcher & OS-Native Kernel Write-Fence / Lethal-Trifecta Sandbox Runner — Backend `#19`, Lead-Only) are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Linux `legatus wrap --rw` project-root create/rename/delete:** Landlock path-beneath rights are inherited, so the previous ancestor-splitting around existing `.git`/`.sigillum` children blocked creating, renaming, or deleting entries directly in a Git project root. Writable directories now keep full create/rename rights; denied children are remounted read-only in a private user/mount namespace. Linux wrap therefore requires unprivileged user namespaces. Denied writes may surface as a read-only filesystem error.
+- **Missing `.git` / `.sigillum` on non-Git trees:** Linux and Windows now materialize empty placeholders for denied paths that do not exist yet, fence them, and remove still-empty placeholders after the wrapped command exits. A crash can leave those empty placeholders behind. macOS Seatbelt already denied `.git`/`.sigillum` by last-match regex even when those paths were absent.
+
 ## [0.3.2] - 2026-12-28
 
 ### Fixed & Hardened

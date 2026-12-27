@@ -39,6 +39,7 @@ fn tag(path: &str, body: &str) -> &'static str {
     match fs::write(path, body) {
         Ok(()) => "OK",
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => "DENIED",
+        Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => "DENIED",
         Err(_) => "OTHER_ERR",
     }
 }
