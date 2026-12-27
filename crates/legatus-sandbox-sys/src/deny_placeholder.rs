@@ -22,6 +22,7 @@ pub(crate) fn materialize_missing_denied(
 /// Materializing `src/.git` under `--rw src` would make Landlock ancestor splitting
 /// withhold write rights from `src` itself. On that fallback, only the wrap cwd
 /// boundary gets placeholders for missing `.git`/`.sigillum`.
+#[cfg(target_os = "linux")]
 pub(crate) fn materialize_cwd_boundary_denied(
     denied_write_paths: &[PathBuf],
     writable_paths: &[PathBuf],
