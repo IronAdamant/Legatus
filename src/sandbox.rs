@@ -282,6 +282,7 @@ impl SandboxedRunner {
                 env_pairs: env_pairs.clone(),
                 writable_paths: Vec::new(),
                 denied_write_paths: Vec::new(),
+                denied_read_paths: Vec::new(),
                 ephemeral_writable_paths: Vec::new(),
                 profile_dir: guard.scratch_root.clone(),
                 stdin_piped: stdin_frame.is_some(),

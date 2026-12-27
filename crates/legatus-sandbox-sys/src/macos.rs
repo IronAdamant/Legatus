@@ -130,7 +130,14 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<MacOsKernelChild, Sandbo
     for p in &spec.denied_write_paths {
         denied.push(canonicalize_best_effort(p));
     }
-    let profile = render_seatbelt_profile(&writable, &denied)?;
+    let mut denied_read = Vec::with_capacity(spec.denied_read_paths.len());
+    for p in &spec.denied_read_paths {
+        let canon = canonicalize_best_effort(p);
+        if !denied_read.contains(&canon) {
+            denied_read.push(canon);
+        }
+    }
+    let profile = render_seatbelt_profile(&writable, &denied, &denied_read)?;
     let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let profile_path = spec
         .profile_dir
@@ -192,10 +199,17 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(c) = fs::canonicalize(path) {
         return c;
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(cp) = fs::canonicalize(parent) {
-            return cp.join(name);
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        tail.push(name.to_os_string());
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
         }
+        cur = parent;
     }
     path.to_path_buf()
 }

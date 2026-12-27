@@ -135,6 +135,7 @@ impl InteractiveWrapper {
         let mut writable = vec![scratch.0.clone()];
         writable.extend(validated_rw.iter().cloned());
         let denied = collect_denied_paths(&validated_rw, &cwd, cfg.allow_git_write);
+        let denied_read = WrapPreset::default_denied_read_paths();
         let env_pairs = build_wrap_env(&scratch.tmp_dir(), effective_tier);
 
         let spec = KernelSandboxSpec {
@@ -144,6 +145,7 @@ impl InteractiveWrapper {
             env_pairs,
             writable_paths: writable,
             denied_write_paths: denied,
+            denied_read_paths: denied_read,
             ephemeral_writable_paths: vec![scratch.0.clone()],
             profile_dir: scratch.0.clone(),
             stdin_piped: false,
@@ -470,6 +472,7 @@ fn render_dry_run(
         ),
         ("writable_paths", to_arr(&spec.writable_paths)),
         ("denied_write_paths", to_arr(&spec.denied_write_paths)),
+        ("denied_read_paths", to_arr(&spec.denied_read_paths)),
     ]);
     let stdout = if cfg.json_mode {
         format!("{}\n", payload.to_json_string())

@@ -161,6 +161,7 @@ impl ProcessWatchdog {
             .push(guard.scratch_root.clone());
         spec.denied_write_paths.push(project_root.join(".git"));
         spec.denied_write_paths.push(project_root.join(".sigillum"));
+        spec.denied_read_paths = crate::wrap_preset::WrapPreset::default_denied_read_paths();
         if preset == EnvelopePreset::ReadWrite && guard.worktree_path().is_none() {
             for rel in write_set {
                 let full = project_root.join(rel);

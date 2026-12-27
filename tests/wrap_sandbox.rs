@@ -470,6 +470,130 @@ fn wrap_live_kernel_fences_writes_propagates_exit_code_and_guards_git() {
             "macOS Seatbelt wrap must permit PTY allocation: code={:?} stdout={stdout} stderr={stderr}",
             pty_out.status.code()
         );
+
+        // 5. macOS Seatbelt hardening: blocks secret reads (~/.ssh, ~/Library/Keychains),
+        //    LaunchServices (`/usr/bin/open`), and AppleEvents (`osascript`) while still
+        //    allowing normal reads.
+        let sec_home = env::temp_dir().join(format!("legatus-sechome-{}", id_hex(6)));
+        let ssh_dir = sec_home.join(".ssh");
+        let kc_dir = sec_home.join("Library").join("Keychains");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&kc_dir).unwrap();
+        let ssh_key = ssh_dir.join("id_ed25519");
+        let kc_file = kc_dir.join("login.keychain-db");
+        let normal_file = sec_home.join("normal.txt");
+        fs::write(&ssh_key, "PRIVATE-KEY-CANARY\n").unwrap();
+        fs::write(&kc_file, "KEYCHAIN-CANARY\n").unwrap();
+        fs::write(&normal_file, "NORMAL-READ-OK\n").unwrap();
+
+        let ssh_read = Command::new(legatus_bin)
+            .env("HOME", &sec_home)
+            .args([
+                "wrap",
+                "--rw",
+                &src_dir.display().to_string(),
+                "--cwd",
+                &repo.root.display().to_string(),
+                "--",
+                "/bin/cat",
+                &ssh_key.display().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ssh read check");
+        assert!(
+            !ssh_read.status.success()
+                && !String::from_utf8_lossy(&ssh_read.stdout).contains("PRIVATE-KEY-CANARY"),
+            "macOS Seatbelt MUST block reading ~/.ssh: stdout={} stderr={}",
+            String::from_utf8_lossy(&ssh_read.stdout),
+            String::from_utf8_lossy(&ssh_read.stderr)
+        );
+
+        let kc_read = Command::new(legatus_bin)
+            .env("HOME", &sec_home)
+            .args([
+                "wrap",
+                "--rw",
+                &src_dir.display().to_string(),
+                "--cwd",
+                &repo.root.display().to_string(),
+                "--",
+                "/bin/cat",
+                &kc_file.display().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run keychain read check");
+        assert!(
+            !kc_read.status.success()
+                && !String::from_utf8_lossy(&kc_read.stdout).contains("KEYCHAIN-CANARY"),
+            "macOS Seatbelt MUST block reading ~/Library/Keychains: stdout={} stderr={}",
+            String::from_utf8_lossy(&kc_read.stdout),
+            String::from_utf8_lossy(&kc_read.stderr)
+        );
+
+        let normal_read = Command::new(legatus_bin)
+            .env("HOME", &sec_home)
+            .args([
+                "wrap",
+                "--rw",
+                &src_dir.display().to_string(),
+                "--cwd",
+                &repo.root.display().to_string(),
+                "--",
+                "/bin/cat",
+                &normal_file.display().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run normal read check");
+        assert!(
+            normal_read.status.success()
+                && String::from_utf8_lossy(&normal_read.stdout).contains("NORMAL-READ-OK"),
+            "macOS Seatbelt must allow reading normal files: stderr={}",
+            String::from_utf8_lossy(&normal_read.stderr)
+        );
+
+        let open_res = Command::new(legatus_bin)
+            .args([
+                "wrap",
+                "--rw",
+                &src_dir.display().to_string(),
+                "--cwd",
+                &repo.root.display().to_string(),
+                "--",
+                "/usr/bin/open",
+                &normal_file.display().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run lsopen check");
+        assert!(
+            !open_res.status.success(),
+            "macOS Seatbelt (deny lsopen) MUST block /usr/bin/open"
+        );
+
+        let ae_res = Command::new(legatus_bin)
+            .args([
+                "wrap",
+                "--rw",
+                &src_dir.display().to_string(),
+                "--cwd",
+                &repo.root.display().to_string(),
+                "--",
+                "/usr/bin/osascript",
+                "-e",
+                r#"tell application "Finder" to count windows"#,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run appleevent check");
+        assert!(
+            !ae_res.status.success(),
+            "macOS Seatbelt (deny appleevent-send) MUST block Finder AppleEvents"
+        );
+
+        let _ = fs::remove_dir_all(&sec_home);
     }
 
     let _ = fs::remove_file(&outside_canary);
@@ -605,6 +729,21 @@ fn wrap_presets_resolve_narrow_paths_and_refuse_poisoned_env_overrides() {
         .get("preset_skipped_missing")
         .and_then(JsonValue::as_array)
         .is_some());
+    let denied_reads: Vec<&str> = dj
+        .get("denied_read_paths")
+        .and_then(JsonValue::as_array)
+        .expect("denied_read_paths array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(denied_reads.iter().any(|p| p.ends_with("/.ssh")));
+    assert!(denied_reads.iter().any(|p| p.ends_with("/.aws")));
+    assert!(denied_reads.iter().any(|p| p.ends_with("/.gnupg")));
+    assert!(denied_reads.iter().any(|p| p.ends_with("/.config/gh")));
+    #[cfg(target_os = "macos")]
+    assert!(denied_reads
+        .iter()
+        .any(|p| p.ends_with("/Library/Keychains")));
 
     // 4. Poisoned env override (pointing a preset env var at $HOME or OS root)
     //    MUST fail closed through `validate_spec` / `validate_rw_paths`.

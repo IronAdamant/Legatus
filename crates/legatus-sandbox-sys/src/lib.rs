@@ -108,6 +108,9 @@ pub struct KernelSandboxSpec {
     /// Existing paths (such as `.git` or `.sigillum`) explicitly write-denied
     /// even if located beneath a writable directory.
     pub denied_write_paths: Vec<PathBuf>,
+    /// High-value credential paths (such as `~/.ssh`, `~/.aws`, `~/.gnupg`,
+    /// `~/Library/Keychains`) explicitly read-denied where supported (macOS Seatbelt).
+    pub denied_read_paths: Vec<PathBuf>,
     /// Paths inside `writable_paths` that are ephemeral scratch dirs owned by the
     /// caller and deleted on Drop (so Windows does not need post-exit SACL restoration).
     pub ephemeral_writable_paths: Vec<PathBuf>,
@@ -451,13 +454,15 @@ pub fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
-/// Builds a macOS Seatbelt SBPL write-fence profile (exposed for cross-OS unit testing).
+/// Builds a macOS Seatbelt SBPL write-fence + secret read-deny + IPC-pivot deny profile
+/// (exposed for cross-OS unit testing).
 pub fn render_seatbelt_profile(
     writable_paths: &[(PathBuf, bool)],
     denied_write_paths: &[PathBuf],
+    denied_read_paths: &[PathBuf],
 ) -> Result<String, SandboxSysError> {
     let mut out = String::from(
-        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n  (literal \"/dev/null\")\n  (literal \"/dev/tty\")\n  (literal \"/dev/dtracehelper\")\n  (literal \"/dev/ptmx\")\n  (regex #\"^/dev/ttys[0-9]+$\")\n",
+        "(version 1)\n(allow default)\n(deny appleevent-send)\n(deny lsopen)\n(deny file-write*)\n(allow file-write*\n  (literal \"/dev/null\")\n  (literal \"/dev/tty\")\n  (literal \"/dev/dtracehelper\")\n  (literal \"/dev/ptmx\")\n  (regex #\"^/dev/ttys[0-9]+$\")\n",
     );
     for (path, is_dir) in writable_paths {
         let escaped = escape_sbpl_path(path)?;
@@ -468,6 +473,14 @@ pub fn render_seatbelt_profile(
     if !denied_write_paths.is_empty() {
         out.push_str("(deny file-write*\n");
         for path in denied_write_paths {
+            let escaped = escape_sbpl_path(path)?;
+            out.push_str(&format!("  (subpath \"{escaped}\")\n"));
+        }
+        out.push_str(")\n");
+    }
+    if !denied_read_paths.is_empty() {
+        out.push_str("(deny file-read*\n");
+        for path in denied_read_paths {
             let escaped = escape_sbpl_path(path)?;
             out.push_str(&format!("  (subpath \"{escaped}\")\n"));
         }

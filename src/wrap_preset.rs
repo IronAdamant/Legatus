@@ -102,6 +102,40 @@ impl WrapPreset {
         }
         Ok(out)
     }
+
+    /// Returns high-value credential paths under the live user's `$HOME` that
+    /// kernel sandboxes read-deny by default (enforced on macOS Seatbelt).
+    pub fn default_denied_read_paths() -> Vec<PathBuf> {
+        let env_get = |key: &str| {
+            env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let Some(home) = resolve_home(&env_get) else {
+            return Vec::new();
+        };
+        Self::denied_read_paths_for_home(&home)
+    }
+
+    /// Returns high-value credential paths under `home` to read-deny by default.
+    pub fn denied_read_paths_for_home(home: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(11);
+        out.extend([
+            home.join(".ssh"),
+            home.join(".aws"),
+            home.join(".gnupg"),
+            home.join(".kube"),
+            home.join(".netrc"),
+            home.join(".pypirc"),
+            home.join(".cargo").join("credentials"),
+            home.join(".cargo").join("credentials.toml"),
+            home.join(".docker").join("config.json"),
+            home.join(".config").join("gh"),
+        ]);
+        #[cfg(target_os = "macos")]
+        out.push(home.join("Library").join("Keychains"));
+        out
+    }
 }
 
 fn resolve_home<F>(env_get: &F) -> Option<PathBuf>

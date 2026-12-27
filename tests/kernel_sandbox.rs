@@ -201,6 +201,10 @@ fn sandbox_sys_unit_quoting_seatbelt_and_forbidden_roots() {
             (PathBuf::from("/private/tmp/one.txt"), false),
         ],
         &[PathBuf::from("/private/tmp/work/.sigillum")],
+        &[
+            PathBuf::from("/Users/test/.ssh"),
+            PathBuf::from("/Users/test/Library/Keychains"),
+        ],
     )
     .expect("render sbpl");
     let allow_pos = sb.find("(allow file-write*").expect("allow block");
@@ -209,6 +213,11 @@ fn sandbox_sys_unit_quoting_seatbelt_and_forbidden_roots() {
         final_deny_pos > allow_pos,
         "explicit .sigillum deny MUST appear after allow block (Seatbelt last-match-wins): {sb}"
     );
+    assert!(sb.contains("(deny appleevent-send)"));
+    assert!(sb.contains("(deny lsopen)"));
+    assert!(sb.contains("(deny file-read*\n"));
+    assert!(sb.contains("(subpath \"/Users/test/.ssh\")"));
+    assert!(sb.contains("(subpath \"/Users/test/Library/Keychains\")"));
     assert!(sb.contains("(literal \"/private/tmp/one.txt\")"));
     let ptmx_pos = sb.find("(literal \"/dev/ptmx\")").expect("ptmx allow rule");
     let ttys_pos = sb
@@ -237,6 +246,7 @@ fn sandbox_sys_unit_quoting_seatbelt_and_forbidden_roots() {
             env_pairs: vec![],
             writable_paths: vec![bad.clone()],
             denied_write_paths: vec![],
+            denied_read_paths: vec![],
             ephemeral_writable_paths: vec![],
             profile_dir: cwd.clone(),
             stdin_piped: false,
@@ -448,6 +458,7 @@ fn kernel_sandbox_timeout_kills_child_and_grandchild_tree_atomically() {
         env_pairs: vec![],
         writable_paths: vec![scratch.clone()],
         denied_write_paths: vec![],
+        denied_read_paths: vec![],
         ephemeral_writable_paths: vec![scratch.clone()],
         profile_dir: scratch.clone(),
         stdin_piped: false,
