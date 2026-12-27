@@ -14,6 +14,31 @@ pub(crate) fn materialize_missing_denied(
     denied_write_paths: &[PathBuf],
     writable_paths: &[PathBuf],
 ) -> Vec<PathBuf> {
+    materialize_missing_denied_filtered(denied_write_paths, writable_paths, None)
+}
+
+/// Fallback-only placeholder creation for hosts that cannot remount denied paths.
+///
+/// Materializing `src/.git` under `--rw src` would make Landlock ancestor splitting
+/// withhold write rights from `src` itself. On that fallback, only the wrap cwd
+/// boundary gets placeholders for missing `.git`/`.sigillum`.
+pub(crate) fn materialize_cwd_boundary_denied(
+    denied_write_paths: &[PathBuf],
+    writable_paths: &[PathBuf],
+    cwd: &Path,
+) -> Vec<PathBuf> {
+    materialize_missing_denied_filtered(
+        denied_write_paths,
+        writable_paths,
+        Some(canonicalize_best_effort(cwd)),
+    )
+}
+
+fn materialize_missing_denied_filtered(
+    denied_write_paths: &[PathBuf],
+    writable_paths: &[PathBuf],
+    cwd_boundary: Option<PathBuf>,
+) -> Vec<PathBuf> {
     let writable: Vec<PathBuf> = writable_paths
         .iter()
         .map(|p| canonicalize_best_effort(p))
@@ -32,6 +57,13 @@ pub(crate) fn materialize_missing_denied(
         }
         if !is_beneath_any(&path, &writable) {
             continue;
+        }
+        if let Some(cwd) = &cwd_boundary {
+            let parent = canonicalize_best_effort(parent);
+            if parent != *cwd && !parent.join(".git").exists() && !parent.join(".sigillum").exists()
+            {
+                continue;
+            }
         }
         let ok = if placeholder_is_file(&path) {
             fs::OpenOptions::new()

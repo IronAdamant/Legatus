@@ -38,10 +38,10 @@
 | `crates/legatus-sandbox-sys/src/windows_abi.rs` | *(Win32 ABI bindings)* | `370` | `extern` | Minimal raw `kernel32`/`advapi32` FFI declarations, `#[repr(C)]` layouts, `OwnedHandle`, pipe/NUL/UTF-16 env marshaling, and SDDL/`EmptyAcl` label helpers (zero crates.io deps). |
 | `crates/legatus-sandbox-sys/src/windows.rs` | `WindowsKernelChild` | `484` | Scoped | Non-admin Low-IL MIC token (`S-1-16-4096`) + nested-IL check + `CreateProcessAsUserW(CREATE_SUSPENDED)` + Job Object (`KILL_ON_JOB_CLOSE`) + interactive TTY/Ctrl+C SACL guard + RAII `EmptyAcl` restoration, plus empty placeholders for missing denied paths. |
 | `crates/legatus-sandbox-sys/src/macos.rs` | `MacOsKernelChild` | `249` | `0` | Built-in `/usr/bin/sandbox-exec` SBPL write-fence launcher with canonicalized writable/denied paths, foreground TTY inheritance for `wrap`, `process_group(0)` tree-kill for headless runs, and RAII `.sb` cleanup. |
-| `crates/legatus-sandbox-sys/src/linux.rs` | `LinuxKernelChild` | `391` | Scoped | Direct Linux Landlock LSM launcher, `/dev/tty` allowance in `wrap`, namespace deny mounts when available, Landlock-only fallback otherwise, `/proc` PID tree-kill, and `pre_exec` Landlock restrict. |
+| `crates/legatus-sandbox-sys/src/linux.rs` | `LinuxKernelChild` | `401` | Scoped | Direct Linux Landlock LSM launcher, `/dev/tty` allowance in `wrap`, namespace deny mounts when available, Landlock-only fallback otherwise, `/proc` PID tree-kill, and `pre_exec` Landlock restrict. |
 | `crates/legatus-sandbox-sys/src/linux_rules.rs` | *(Landlock rules)* | `171` | Scoped | Landlock ruleset creation and writable-path grants, including ancestor splitting around denied children for the stock-Ubuntu fallback. |
 | `crates/legatus-sandbox-sys/src/linux_ns.rs` | `DenyMountPlan` | `367` | Scoped | Private user/mount namespace helper that bind-mounts denied paths read-only (or unlink-busy), remaps the child back to the original uid, and probes whether those mounts work. |
-| `crates/legatus-sandbox-sys/src/deny_placeholder.rs` | *(RAII placeholders)* | `84` | `0` | Creates empty `.git`/`.sigillum` (and Git metadata file) placeholders for missing denied paths beneath writable roots, then removes still-empty placeholders after exit. |
+| `crates/legatus-sandbox-sys/src/deny_placeholder.rs` | *(RAII placeholders)* | `109` | `0` | Creates empty `.git`/`.sigillum` (and Git metadata file) placeholders for missing denied paths beneath writable roots, then removes still-empty placeholders after exit. |
 
 ---
 

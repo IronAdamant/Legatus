@@ -20,7 +20,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use crate::deny_placeholder::{materialize_missing_denied, remove_placeholders};
+use crate::deny_placeholder::{
+    materialize_cwd_boundary_denied, materialize_missing_denied, remove_placeholders,
+};
 use crate::linux_ns::{build_deny_mount_plan, enter_deny_mount_namespace, userns_mounts_available};
 use crate::linux_rules::{
     add_path_rule, add_writable_paths_full, add_writable_paths_respecting_denies,
@@ -267,8 +269,16 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
             let _ = add_path_rule(ruleset.0, Path::new("/dev/tty"), file_mask);
         }
 
-        let placeholders =
-            materialize_missing_denied(&spec.denied_write_paths, &spec.writable_paths);
+        let mounts_available = userns_mounts_available();
+        let placeholders = if mounts_available {
+            materialize_missing_denied(&spec.denied_write_paths, &spec.writable_paths)
+        } else {
+            materialize_cwd_boundary_denied(
+                &spec.denied_write_paths,
+                &spec.writable_paths,
+                &spec.cwd,
+            )
+        };
         let denied: Vec<PathBuf> = spec
             .denied_write_paths
             .iter()
@@ -279,7 +289,7 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
             &spec.denied_write_paths,
             &spec.denied_unlink_paths,
         );
-        let use_deny_mounts = mount_plan.needs_mounts() && userns_mounts_available();
+        let use_deny_mounts = mount_plan.needs_mounts() && mounts_available;
         if mount_plan.needs_mounts() && !use_deny_mounts {
             eprintln!(
                 "legatus wrap warning: Linux user-namespace mounts are unavailable; Landlock-only fallback keeps .git and .sigillum protected, but creating or renaming entries in a writable directory that contains them may fail"
