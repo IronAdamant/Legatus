@@ -19,6 +19,7 @@ use crate::stream::StreamResultParser;
 use crate::velum::compact::{shape_json_object, CompactConfig, DEFAULT_MAX_BYTES};
 use crate::velum::json::JsonValue;
 use crate::worktree::WorktreeGuard;
+use legatus_sandbox_sys::{IsolationTier, SandboxMode};
 
 const SUBAGENT_BOOL_ENV_VARS: &[&str] = &[
     "LEGATUS_SUBAGENT",
@@ -109,6 +110,7 @@ pub struct DispatchParams {
     pub caller_tier: u8,
     pub project_root: Option<PathBuf>,
     pub allow_home_root: bool,
+    pub sandbox_mode: SandboxMode,
     pub verbose: bool,
 }
 
@@ -214,11 +216,14 @@ impl DispatchCoordinator {
             auth_env_var: params.auth_env_var.clone(),
             extra_args: Vec::new(),
             skip_git_integrity: false,
+            sandbox_mode: params.sandbox_mode,
         };
 
         let outcome = match SandboxedRunner.execute(&sb_req, Some(&ledger)) {
             Ok(o) => o,
-            Err(SandboxError::PolicyRefused(m)) | Err(SandboxError::EdrArgvViolation(m)) => {
+            Err(SandboxError::PolicyRefused(m))
+            | Err(SandboxError::KernelUnsupported(m))
+            | Err(SandboxError::EdrArgvViolation(m)) => {
                 return (1, refusal_json("policy_refused", &m));
             }
             Err(e) => {
@@ -262,6 +267,7 @@ impl DispatchCoordinator {
             worktree_clean_verified: outcome.worktree_clean_verified,
             argv_edr_clean: outcome.argv_edr_clean,
             env_scrubbed: outcome.env_scrubbed,
+            isolation_tier: outcome.isolation_tier.as_str().to_string(),
             wall_ms: outcome.wall_ms,
             pid_group: Some(outcome.pid_group),
             summary: RunLedger::scrub_text(&raw_summary),
@@ -429,6 +435,7 @@ fn failed_record(
         worktree_clean_verified: true,
         argv_edr_clean: true,
         env_scrubbed: true,
+        isolation_tier: IsolationTier::PolicyOnly.as_str().to_string(),
         wall_ms: 0,
         pid_group: None,
         summary: RunLedger::scrub_text(summary),
@@ -477,6 +484,7 @@ fn shape_dispatch_json(
         ),
         ("argv_edr_clean", JsonValue::Bool(rec.argv_edr_clean)),
         ("env_scrubbed", JsonValue::Bool(rec.env_scrubbed)),
+        ("isolation_tier", JsonValue::Str(rec.isolation_tier.clone())),
         (
             "wall_ms",
             JsonValue::Int(rec.wall_ms.min(i64::MAX as u64) as i64),

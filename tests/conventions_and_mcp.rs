@@ -67,36 +67,42 @@ fn convention_1_refuses_home_and_filesystem_roots() {
     assert!(resp.contains("policy_denied"));
 }
 
+fn sample_record(idx: u64, wave_id: Option<&str>) -> RunRecord {
+    RunRecord {
+        run_id: format!("leg-compact-{idx:04}"),
+        session_id: format!("sess-compact-{idx:04}"),
+        wave_id: wave_id.map(Into::into),
+        generation: 1,
+        tier: 2,
+        role: "forager".into(),
+        envelope: "web-ro".into(),
+        requested_host: "agy".into(),
+        effective_host: "agy".into(),
+        effective_model: "gemini-helium-low-2026".into(),
+        fallback_triggered: false,
+        fallback_reason: None,
+        status: "ok".into(),
+        resumable: true,
+        stream_result_verified: true,
+        worktree_clean_verified: true,
+        argv_edr_clean: true,
+        env_scrubbed: true,
+        isolation_tier: "policy_only".into(),
+        wall_ms: 42,
+        pid_group: Some(1234),
+        summary: format!("completed forage item {idx} with structured details"),
+        timestamp_unix_ms: 1_700_000_000_000 + idx,
+    }
+}
+
 #[test]
 fn convention_2_compact_default_and_verbose_override() {
     let repo = common::TempGitRepo::new("compact");
     let ledger = RunLedger::for_project(&repo.root);
     for idx in 0..40 {
-        let rec = RunRecord {
-            run_id: format!("leg-compact-{idx:04}"),
-            session_id: format!("sess-compact-{idx:04}"),
-            wave_id: Some("wave-1".into()),
-            generation: 1,
-            tier: 2,
-            role: "forager".into(),
-            envelope: "web-ro".into(),
-            requested_host: "agy".into(),
-            effective_host: "agy".into(),
-            effective_model: "gemini-helium-low-2026".into(),
-            fallback_triggered: false,
-            fallback_reason: None,
-            status: "ok".into(),
-            resumable: true,
-            stream_result_verified: true,
-            worktree_clean_verified: true,
-            argv_edr_clean: true,
-            env_scrubbed: true,
-            wall_ms: 42,
-            pid_group: Some(1234),
-            summary: format!("completed forage item {idx} with structured details"),
-            timestamp_unix_ms: 1_700_000_000_000 + idx,
-        };
-        ledger.append_run(&rec).expect("append run");
+        ledger
+            .append_run(&sample_record(idx, Some("wave-1")))
+            .expect("append run");
     }
 
     let compact = CliRunner.run(&[
@@ -162,7 +168,18 @@ fn convention_3_and_4_five_state_health_distinct_from_tool_ledger_and_bounded_wa
         .get("tool_ledger")
         .and_then(JsonValue::as_array)
         .expect("tool_ledger");
-    assert_eq!(ledger_arr.len(), 4);
+    assert_eq!(ledger_arr.len(), 5);
+    let kernel_entry = ledger_arr
+        .iter()
+        .find(|e| e.get("tool").and_then(JsonValue::as_str) == Some("kernel-sandbox"))
+        .expect("kernel-sandbox ledger entry");
+    assert!(
+        matches!(
+            kernel_entry.get("status").and_then(JsonValue::as_str),
+            Some("PASS") | Some("UNSUPPORTED_ENV")
+        ),
+        "unexpected kernel-sandbox status: {kernel_entry:?}"
+    );
     let local_entry = ledger_arr
         .iter()
         .find(|e| e.get("tool").and_then(JsonValue::as_str) == Some("local-model"))
@@ -189,32 +206,7 @@ fn convention_3_and_4_five_state_health_distinct_from_tool_ledger_and_bounded_wa
 
     // 4. READY (>= 1 valid record)
     let ledger = RunLedger::for_project(&repo.root);
-    ledger
-        .append_run(&RunRecord {
-            run_id: "leg-health-1".into(),
-            session_id: "sess-health-1".into(),
-            wave_id: None,
-            generation: 1,
-            tier: 2,
-            role: "forager".into(),
-            envelope: "web-ro".into(),
-            requested_host: "agy".into(),
-            effective_host: "agy".into(),
-            effective_model: "gemini-helium-low-2026".into(),
-            fallback_triggered: false,
-            fallback_reason: None,
-            status: "ok".into(),
-            resumable: true,
-            stream_result_verified: true,
-            worktree_clean_verified: true,
-            argv_edr_clean: true,
-            env_scrubbed: true,
-            wall_ms: 10,
-            pid_group: Some(1),
-            summary: "ok".into(),
-            timestamp_unix_ms: 1_700_000_000_000,
-        })
-        .expect("append");
+    ledger.append_run(&sample_record(1, None)).expect("append");
     let r4 = probe.check(Some(&repo.root), false).expect("probe 4");
     assert_eq!(r4.envelope.health, HealthState::Ready);
     assert!(r4.envelope.ready);

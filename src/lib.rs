@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+pub use legatus_sandbox_sys::{IsolationTier, KernelProbe, SandboxMode};
+
 pub mod cli;
 pub mod dispatcher;
 pub mod envelope;

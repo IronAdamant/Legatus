@@ -18,8 +18,7 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::envelope::{EnvelopePreset, PermissionEnvelope};
 use crate::ledger::{RunLedger, RunRecord, VigilRegistration};
@@ -27,6 +26,7 @@ use crate::routing::HostKind;
 use crate::sandbox_proc::ProcessWatchdog;
 use crate::velum::json::JsonValue;
 use crate::worktree::WorktreeGuard;
+use legatus_sandbox_sys::{IsolationTier, KernelSandboxSpec, SandboxMode, SandboxSysError};
 
 const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARGV_ITEM_BYTES: usize = 512;
@@ -62,6 +62,7 @@ pub struct SandboxRequest {
     pub auth_env_var: Option<String>,
     pub extra_args: Vec<String>,
     pub skip_git_integrity: bool,
+    pub sandbox_mode: SandboxMode,
 }
 
 /// Captured execution outcome returned by [`SandboxedRunner::execute`].
@@ -74,6 +75,7 @@ pub struct SandboxOutcome {
     pub notification_triggered: bool,
     pub wall_ms: u64,
     pub pid_group: u32,
+    pub isolation_tier: IsolationTier,
     pub worktree_clean_verified: bool,
     pub argv_edr_clean: bool,
     pub env_scrubbed: bool,
@@ -88,6 +90,7 @@ pub struct SandboxOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxError {
     PolicyRefused(String),
+    KernelUnsupported(String),
     EdrArgvViolation(String),
     SpawnFailed(String),
     Io(String),
@@ -98,6 +101,7 @@ impl fmt::Display for SandboxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PolicyRefused(m) => write!(f, "policy_refused: {m}"),
+            Self::KernelUnsupported(m) => write!(f, "kernel_sandbox_unsupported: {m}"),
             Self::EdrArgvViolation(m) => write!(f, "edr_argv_violation: {m}"),
             Self::SpawnFailed(m) => write!(f, "spawn_failed: {m}"),
             Self::Io(m) => write!(f, "sandbox I/O error: {m}"),
@@ -270,15 +274,63 @@ impl SandboxedRunner {
             format!("{f}\n").into_bytes()
         });
 
-        let mut outcome = spawn_and_watch(
-            &binary,
-            &child_argv,
-            &workdir,
-            &env_pairs,
-            stdin_frame,
-            ledger,
-            req,
-        )?;
+        let make_spec = || {
+            let mut spec = KernelSandboxSpec {
+                binary: binary.clone(),
+                args: child_argv.clone(),
+                cwd: workdir.clone(),
+                env_pairs: env_pairs.clone(),
+                writable_paths: Vec::new(),
+                denied_write_paths: Vec::new(),
+                ephemeral_writable_paths: Vec::new(),
+                profile_dir: guard.scratch_root.clone(),
+                stdin_piped: stdin_frame.is_some(),
+            };
+            ProcessWatchdog::apply_sandbox_paths(
+                &mut spec,
+                &req.project_root,
+                req.envelope.preset,
+                &req.envelope.write_set,
+                &guard,
+            );
+            spec
+        };
+        let mut outcome = match req.sandbox_mode {
+            SandboxMode::Policy => spawn_and_watch(
+                &binary,
+                &child_argv,
+                &workdir,
+                &env_pairs,
+                stdin_frame,
+                ledger,
+                req,
+            )?,
+            SandboxMode::Kernel => spawn_kernel_and_watch(&make_spec(), stdin_frame, ledger, req)?,
+            SandboxMode::Auto if legatus_sandbox_sys::probe_kernel_support().supported => {
+                match spawn_kernel_and_watch(&make_spec(), stdin_frame.clone(), ledger, req) {
+                    Ok(o) => o,
+                    Err(SandboxError::KernelUnsupported(_)) => spawn_and_watch(
+                        &binary,
+                        &child_argv,
+                        &workdir,
+                        &env_pairs,
+                        stdin_frame,
+                        ledger,
+                        req,
+                    )?,
+                    Err(e) => return Err(e),
+                }
+            }
+            SandboxMode::Auto => spawn_and_watch(
+                &binary,
+                &child_argv,
+                &workdir,
+                &env_pairs,
+                stdin_frame,
+                ledger,
+                req,
+            )?,
+        };
 
         outcome.worktree_clean_verified = match before_git {
             Some((ref before_status, (ref before_digests, ref before_runs))) => {
@@ -338,98 +390,96 @@ fn spawn_and_watch(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    let started = Instant::now();
-    let mut child = cmd.spawn().map_err(|e| {
+    let child = cmd.spawn().map_err(|e| {
         SandboxError::SpawnFailed(format!("spawn '{}' failed: {e}", binary.display()))
     })?;
     let pid = child.id();
     record_vigil(ledger, req, pid, "running");
-
-    let stdin_writer = stdin_frame.and_then(|b| {
-        child
-            .stdin
-            .take()
-            .map(|p| ProcessWatchdog::spawn_writer(p, b))
-    });
-    let stdout_cap = child
-        .stdout
-        .take()
-        .map(|p| ProcessWatchdog::spawn_reader(p, MAX_CAPTURE_BYTES));
-    let stderr_cap = child
-        .stderr
-        .take()
-        .map(|p| ProcessWatchdog::spawn_reader(p, MAX_CAPTURE_BYTES));
 
     let notify_dur = Duration::from_secs(
         req.notification_timeout_secs
             .clamp(1, MAX_SANDBOX_TIMEOUT_SECS),
     );
     let timeout_dur = Duration::from_secs(req.timeout_secs.clamp(1, MAX_SANDBOX_TIMEOUT_SECS));
-    let notify_at = started.checked_add(notify_dur).unwrap_or(started);
-    let deadline = started.checked_add(timeout_dur).unwrap_or(started);
-    let (mut notification_triggered, mut timed_out) = (false, false);
-
-    let status = loop {
-        if !notification_triggered && Instant::now() >= notify_at {
-            notification_triggered = true;
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            Ok(None) | Err(_) => {
-                timed_out = true;
-                ProcessWatchdog::kill_process_tree(pid, Some(&mut child));
-                break None;
-            }
-        }
-    };
-
-    let drain_until = if timed_out {
-        drop(stdin_writer);
-        Instant::now()
-            .checked_add(Duration::from_millis(150))
-            .unwrap_or_else(Instant::now)
-    } else {
-        if let Some((rx, handle)) = stdin_writer {
-            if ProcessWatchdog::wait_chan(&rx, deadline) {
-                let _ = handle.join();
-            }
-        }
-        deadline
-    };
-    let (stdout, out_eof) = ProcessWatchdog::finish_pipe(stdout_cap, drain_until);
-    let (stderr, err_eof) = ProcessWatchdog::finish_pipe(stderr_cap, drain_until);
-    if !out_eof || !err_eof {
-        timed_out = true;
-        ProcessWatchdog::kill_process_tree(pid, None);
-    } else {
-        #[cfg(unix)]
-        ProcessWatchdog::kill_process_tree(pid, None);
-    }
-
+    let (exit_code, stdout, stderr, timed_out, notification_triggered, wall_ms) =
+        ProcessWatchdog::watch_std_child(
+            child,
+            stdin_frame,
+            MAX_CAPTURE_BYTES,
+            timeout_dur,
+            notify_dur,
+        );
     record_vigil(
         ledger,
         req,
         pid,
         if timed_out { "killed" } else { "exited" },
     );
-    let exit_code = if timed_out {
-        -1
-    } else {
-        status.and_then(|s| s.code()).unwrap_or(-1)
-    };
     Ok(SandboxOutcome {
         exit_code,
         stdout,
         stderr,
         timed_out,
         notification_triggered,
-        wall_ms: started.elapsed().as_millis() as u64,
+        wall_ms,
         pid_group: pid,
+        isolation_tier: IsolationTier::PolicyOnly,
         worktree_clean_verified: true,
         argv_edr_clean: true,
         env_scrubbed: true,
         child_argv: argv.to_vec(),
+        staged_prompt_path: PathBuf::new(),
+        ephemeral_home_path: PathBuf::new(),
+        settings_path: PathBuf::new(),
+        temp_worktree_path: None,
+    })
+}
+
+fn spawn_kernel_and_watch(
+    spec: &KernelSandboxSpec,
+    stdin_frame: Option<Vec<u8>>,
+    ledger: Option<&RunLedger>,
+    req: &SandboxRequest,
+) -> Result<SandboxOutcome, SandboxError> {
+    let child = legatus_sandbox_sys::spawn(spec).map_err(|e| match e {
+        SandboxSysError::Unsupported(m) => SandboxError::KernelUnsupported(m),
+        SandboxSysError::InvalidSpec(m) => SandboxError::PolicyRefused(m),
+        SandboxSysError::SpawnFailed(m) => SandboxError::SpawnFailed(m),
+    })?;
+    let pid = child.pid();
+    record_vigil(ledger, req, pid, "running");
+    let notify_dur = Duration::from_secs(
+        req.notification_timeout_secs
+            .clamp(1, MAX_SANDBOX_TIMEOUT_SECS),
+    );
+    let timeout_dur = Duration::from_secs(req.timeout_secs.clamp(1, MAX_SANDBOX_TIMEOUT_SECS));
+    let (exit_code, stdout, stderr, timed_out, notification_triggered, wall_ms, isolation_tier) =
+        ProcessWatchdog::watch_kernel_child(
+            child,
+            stdin_frame,
+            MAX_CAPTURE_BYTES,
+            timeout_dur,
+            notify_dur,
+        );
+    record_vigil(
+        ledger,
+        req,
+        pid,
+        if timed_out { "killed" } else { "exited" },
+    );
+    Ok(SandboxOutcome {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+        notification_triggered,
+        wall_ms,
+        pid_group: pid,
+        isolation_tier,
+        worktree_clean_verified: true,
+        argv_edr_clean: true,
+        env_scrubbed: true,
+        child_argv: spec.args.clone(),
         staged_prompt_path: PathBuf::new(),
         ephemeral_home_path: PathBuf::new(),
         settings_path: PathBuf::new(),

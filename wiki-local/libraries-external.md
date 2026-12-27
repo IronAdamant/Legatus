@@ -4,15 +4,15 @@
 
 ## 1. Zero External Rust Crate Dependencies (Hard Invariant)
 
-Legatus compiles strictly against the Rust standard library (`std`, `core`, `alloc`) on Rust `1.83.0` (`edition = "2021"`):
+Legatus compiles strictly against the Rust standard library (`std`, `core`, `alloc`) on Rust `1.83.0` (`edition = "2021"`) as a 2-crate local workspace (`legatus` + `crates/legatus-sandbox-sys`):
 
-- `[dependencies]` — **EMPTY**
-- `[dev-dependencies]` — **EMPTY**
-- `[build-dependencies]` — **EMPTY**
-- `Cargo.lock` — strictly **`1` package** (`legatus`)
-- `#![forbid(unsafe_code)]` enforced at crate root
+- Root `[dependencies]` — strictly local path crate `legatus-sandbox-sys = { path = "crates/legatus-sandbox-sys" }` (zero crates.io/git deps)
+- `crates/legatus-sandbox-sys` `[dependencies]` — **EMPTY**
+- All `[dev-dependencies]` & `[build-dependencies]` — **EMPTY**
+- `Cargo.lock` — strictly **`2` local workspace packages** (`legatus`, `legatus-sandbox-sys`), zero `source =`
+- `#![forbid(unsafe_code)]` enforced across 100% of `legatus` core (`src/lib.rs`, `src/main.rs`, `src/bin/legatus-mcp.rs`); OS kernel ABI FFI isolated strictly in `crates/legatus-sandbox-sys/` (`#![deny(unsafe_op_in_unsafe_fn)]`, 0 `unsafe` in `lib.rs` and `macos.rs`)
 
-**Mechanical Enforcement:** `tests/zero_deps.rs` verifies empty dependency tables and `Cargo.lock` package count == `1` on every `cargo test --locked` run.
+**Mechanical Enforcement:** `tests/zero_deps.rs` verifies zero external deps, `Cargo.lock` package count == `2` with zero `source =`, `#![forbid(unsafe_code)]` across core, and `<500` exec LOC + 0 `unsafe` in `macos.rs`/`lib.rs` on every `cargo test --workspace --locked` run.
 
 ---
 
@@ -26,6 +26,7 @@ Legatus never embeds LLM SDKs or network HTTP crate stacks and **never auto-inst
 | `claude` | Claude Code headless CLI (`claude -p ... --settings <envelope.json> --output-format stream-json`). | `claude --version` | Same strict envelope, env-scrub, banned-flag guard (`--dangerously-skip-permissions` hard-refused), and NDJSON `{"event":"result"}` verification. | Emits `{"tool": "claude", "status": "NOT_INSTALLED"}` in `tool_ledger`. |
 | Local Model (`local`: Nemotron / Ollama / OpenAI-compatible) | Disposable Tier 2 local inference worker (`forager`, `tester`). | Loopback-pinned SSRF-validated health probe within `wait_ms` | Detached-`HEAD` guard refuses `curator` and Stage 4 pre-flights; RAII `Drop` cleans up any temporary worktree. | Returns `UNSUPPORTED_ENV` (`NEMOTRON_UNAVAILABLE`) and automatically fails over to configured `--fallback-host` (`agy` or `claude`) with structured fallback logging. |
 | `git` | Pre/post read-only worktree integrity check (`git status --short`) and isolated worktree management. | `git --version` | Always passes `--no-optional-locks`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `Stdio::null()`. | Fails closed when read-only integrity check or worktree isolation is required. |
+| `kernel-sandbox` | Built-in OS kernel write-fence & process-tree containment (Windows Low-IL MIC + Job Object, macOS `/usr/bin/sandbox-exec`, Linux Landlock LSM). | `legatus_sandbox_sys::probe_kernel_support()` | Zero third-party tools; enforces kernel write-fencing by default (`--sandbox auto`) and fails closed on `--sandbox kernel` if unavailable. | Emits `{"tool": "kernel-sandbox", "status": "UNSUPPORTED_ENV"}` in `tool_ledger`; `--sandbox auto` gracefully falls back to `policy_only`. |
 
 ---
 

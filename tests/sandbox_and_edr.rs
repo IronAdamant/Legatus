@@ -22,6 +22,7 @@ use legatus::sandbox::{SandboxError, SandboxRequest, SandboxedRunner};
 use legatus::velum::crypto::id_hex;
 use legatus::velum::json::JsonValue;
 use legatus::worktree::WorktreeGuard;
+use legatus::SandboxMode;
 
 #[test]
 fn web_ro_scrubs_aws_github_ssh_and_isolates_ephemeral_home() {
@@ -56,6 +57,8 @@ fn web_ro_scrubs_aws_github_ssh_and_isolates_ephemeral_home() {
             &prompt_file.display().to_string(),
             "--project-root",
             &repo.root.display().to_string(),
+            "--sandbox",
+            "policy",
             "--json",
         ])
         .env("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
@@ -195,6 +198,7 @@ fn edr_staged_temp_files_deleted_in_drop_and_argv_guard_blocks_sensitive_args() 
                 auth_env_var: None,
                 extra_args: vec![],
                 skip_git_integrity: false,
+                sandbox_mode: SandboxMode::Auto,
             },
             None,
         )
@@ -368,6 +372,8 @@ fn readonly_worktree_mutation_fails_closed_even_on_exit_zero() {
         format!("MODE:MUTATE_WORKTREE:{}", sneaky_file.display()),
         "--project-root".into(),
         repo.root.display().to_string(),
+        "--sandbox".into(),
+        "policy".into(),
         "--json".into(),
     ]);
 
@@ -420,6 +426,7 @@ fn local_readwrite_detached_worktree_is_cleaned_up_in_drop() {
                 auth_env_var: None,
                 extra_args: vec![],
                 skip_git_integrity: false,
+                sandbox_mode: SandboxMode::Auto,
             },
             None,
         )

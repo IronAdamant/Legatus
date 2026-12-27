@@ -57,6 +57,8 @@ fn l1_worker_env_injects_subagent_markers_and_blocks_legatus_mcp_reentry() {
         &format!("MODE:DUMP_REPORT:{}", report_path.display()),
         "--project-root",
         &repo.root.display().to_string(),
+        "--sandbox",
+        "policy",
         "--json",
     ]);
     assert_eq!(out_env.exit_code, 0, "out={}", out_env.stdout);
@@ -84,6 +86,8 @@ fn l1_worker_env_injects_subagent_markers_and_blocks_legatus_mcp_reentry() {
         &format!("MODE:CALL_MCP:{mcp_bin}|{}", mcp_out_path.display()),
         "--project-root",
         &repo.root.display().to_string(),
+        "--sandbox",
+        "policy",
         "--json",
     ]);
     assert_eq!(out_mcp.exit_code, 0, "out={}", out_mcp.stdout);
@@ -187,6 +191,8 @@ fn l3_watchdog_timeout_kills_child_and_grandchild_tree_without_orphans() {
         "1",
         "--project-root",
         &repo.root.display().to_string(),
+        "--sandbox",
+        "policy",
         "--json",
     ]);
 

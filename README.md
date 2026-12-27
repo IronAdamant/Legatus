@@ -3,7 +3,7 @@
 [![CI](https://github.com/IronAdamant/Legatus/actions/workflows/ci.yml/badge.svg)](https://github.com/IronAdamant/Legatus/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Run AI helpers with strict, job-specific permission rules and a clean temporary environment—so a web-research helper isn't given access to your files, keys, or terminal.**
+**Run AI helpers inside an OS-enforced write-fence sandbox with strict job-specific permissions and a clean temporary environment—using only your operating system's built-in security controls (zero Docker, zero third-party software).**
 
 > **Want the deep technical details or using this with an AI coding tool?** Jump straight to [AGENTS.md](AGENTS.md) for exact command flags, security guarantees, schemas, and integration specs.
 
@@ -17,7 +17,8 @@ If you give a single AI assistant access to the internet, your local files, and 
 
 Think of Legatus as a **strict security desk for AI helpers**:
 
-- **Separates web browsing from your computer:** A helper assigned to look up documentation (`web-ro`) gets permission rules that allow web search/fetch while denying file, edit, and shell tools (and starts inside an empty temporary folder). A helper assigned to read code (`readonly`) gets rules that deny editing and web access. *(Tool blocks are passed to `agy`/`claude` via `--settings` and enforced by the host CLI; Legatus itself enforces the cleared environment, empty temp home, and post-run workspace integrity checks.)*
+- **Real OS-enforced write fence (zero extra software):** By default (`--sandbox auto`), Legatus launches each helper inside your operating system's own kernel write-fence—**Windows Mandatory Integrity Control (Low Integrity + Job Object)** with zero admin rights needed, **macOS built-in Seatbelt (`sandbox-exec`)**, or **Linux Kernel Landlock LSM**. Even if a helper ignores its AI settings and tries to edit or delete files outside its allowed area (like your sibling folders, personal dotfiles, `.git`, or `.sigillum`), the operating system itself blocks the write with `Permission Denied`—while still letting cloud AI helpers read libraries and connect to their model APIs.
+- **Separates web browsing from your computer:** A helper assigned to look up documentation (`web-ro`) gets permission rules that allow web search/fetch while denying file, edit, and shell tools (and starts inside an empty temporary folder with zero project write access). A helper assigned to read code (`readonly`) gets rules that deny editing and web access. *(Per-tool rules are passed to `agy`/`claude` via `--settings` and enforced by the host CLI; the OS kernel enforces the write fence and process-tree kill, and Legatus itself enforces the cleared environment, empty temp home, and post-run workspace integrity checks.)*
 - **Clears your environment and home folder automatically:** Before launching any helper, Legatus clears inherited environment variables (dropping SSH agents, cloud tokens, and other secrets) and gives the helper an empty temporary home folder—so your SSH keys, cloud credentials, and personal configs aren't sitting where it looks. By default, only the selected host's own model API key (`ANTIGRAVITY_API_KEY`, `ANTHROPIC_API_KEY`, or `LOCAL_MODEL_API_KEY`) is passed through so the CLI can authenticate, or you can pick one allowlisted key with `--auth-env`.
 - **Keeps simple jobs off the strongest models:** Enforces role and tier rules that keep simple, noisy work (like web searches or test runs) off frontier models—with explicit local-to-cloud fallback (`--fallback-host` + `--fallback-model`) if a local server isn't running—while reserving stronger models for writing and reviewing code.
 - **Never hangs and never trusts guesswork:** Enforces strict time limits, shuts down stuck background processes cleanly, verifies structured completion output instead of blindly trusting a "finished" status, double-checks that read-only helpers didn't touch your project files, and blocks reusing failed sessions.
@@ -26,7 +27,7 @@ Think of Legatus as a **strict security desk for AI helpers**:
 
 ## How to Use It (Plain-English Guide)
 
-Legatus works **completely on its own** from your terminal whenever you want to launch a permission-locked AI helper (using `agy`, `claude`, or a local model server you already have installed). It does not require [Mem-Harness](https://github.com/IronAdamant/Mem-Harness), though if you use Mem-Harness it plugs in automatically as a coordinator-only tool.
+Legatus works **completely on its own** from your terminal whenever you want to launch a write-fenced, permission-locked AI helper (using `agy`, `claude`, or a local model server you already have installed). It does not require Docker, Podman, VMs, or [Mem-Harness](https://github.com/IronAdamant/Mem-Harness), though if you use Mem-Harness it plugs in automatically as a coordinator-only tool.
 
 ### 1. Install It
 
@@ -42,7 +43,7 @@ This installs `legatus` (for terminal use) and `legatus-mcp` (for connecting to 
 
 ### 2. Check What Is Ready
 
-Run this inside a project folder to see which AI CLIs (`agy`, `claude`, local model server) and `git` are installed:
+Run this inside a project folder to see which AI CLIs (`agy`, `claude`, local model server), `git`, and your OS's built-in `kernel-sandbox` are ready:
 
 ```sh
 legatus ready --json
@@ -68,7 +69,11 @@ Legatus **never** downloads or installs AI runtimes on its own—it reports hone
   ```sh
   legatus run --host local --fallback-host agy --fallback-model <explicit-cloud-model-id> --role tester --envelope verify-ro --model <explicit-local-model-id> --prompt-file notes/test.md --json
   ```
-- **See recent helper runs** (with secrets automatically scrubbed from logs):
+- **Require strict OS kernel write-fencing** (fail instead of falling back if kernel sandboxing isn't available; default is `--sandbox auto`):
+  ```sh
+  legatus run --host agy --role forager --envelope readonly --sandbox kernel --model <explicit-model-id> --prompt-file notes/review.md --json
+  ```
+- **See recent helper runs** (including which isolation tier ran, with secrets automatically scrubbed from logs):
   ```sh
   legatus runs --limit 20 --json
   ```
@@ -77,8 +82,8 @@ Legatus **never** downloads or installs AI runtimes on its own—it reports hone
 
 - **Helpers cannot spawn their own helpers endlessly:** Only the top-level coordinator can launch workers; sub-agent sessions are automatically blocked from calling `legatus` or `legatus-mcp`.
 - **Refuses vague model shortcuts:** Requires explicit model names instead of ambiguous aliases like `fast` or `latest` so you always know what actually ran.
-- **Protects your workspace:** Read-only runs verify your project stayed completely untouched afterward, and edit-permitted runs (`--envelope readwrite --write-set ...`) verify edits stay inside the allowed paths (running inside an isolated detached worktree for local-model runs).
-- **Zero outside dependencies:** Written purely with Rust's safe built-in standard library, verified automatically on Linux, macOS, and Windows.
+- **Protects your workspace:** The OS kernel write-fence physically blocks writes outside allowed paths (including `.git` and `.sigillum`) during execution, read-only runs verify your project stayed completely untouched afterward, and edit-permitted runs (`--envelope readwrite --write-set ...`) confine edits strictly to the allowed paths (running inside an isolated detached worktree for local-model runs).
+- **Zero outside dependencies:** Written purely in Rust's standard library (with the tiny OS kernel boundary isolated into its own local workspace crate while 100% of Legatus core forbids `unsafe`), verified automatically on Linux, macOS, and Windows.
 
 ---
 

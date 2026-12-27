@@ -30,13 +30,18 @@ First-principles reference for the OS isolation, Lethal-Trifecta enforcement, RA
 
 ---
 
-## 3. `src/sandbox.rs` (`SandboxedRunner`) & `src/sandbox_proc.rs` (`ProcessWatchdog`)
+## 3. `src/sandbox.rs` (`SandboxedRunner`), `src/sandbox_proc.rs` (`ProcessWatchdog`) & `crates/legatus-sandbox-sys/`
 
-**First-Principles Invariant:** Assume child prompts may be adversarial or contain security/CVE prose. Isolate the OS environment, keep `argv` strictly neutral, close `stdin` at the OS level, and bound wall-clock execution with reliable OS tree-kill termination.
+**First-Principles Invariant:** Assume child prompts or tools may ignore host `--settings` JSON. Enforce an OS-kernel write-fence and atomic process-tree containment using built-in OS primitives (zero external crates, zero third-party containers), isolate the OS environment, keep `argv` strictly neutral, and close `stdin` at the OS level.
 
+- **OS-Native Kernel Write-Fence (`crates/legatus-sandbox-sys/`, `--sandbox auto|kernel|policy`, default `auto`):**
+  - `validate_spec`: Hard-refuses `$HOME`, filesystem roots (`/`, `C:\`), OS system directories (`/etc`, `C:\Windows`, etc.), and NUL bytes as kernel-writable paths. Under `SandboxMode::Auto`, `InvalidSpec` and `SpawnFailed` ALWAYS fail closed; only `SandboxSysError::Unsupported` downgrades to `policy_only`.
+  - **Windows (`windows.rs` + `windows_abi.rs`, `kernel_windows_low_il`):** Derives a non-admin Low Integrity Level (`S-1-16-4096` + `NO_WRITE_UP`) token via `OpenProcessToken` + `DuplicateTokenEx` + `SetTokenInformation`, spawns `CreateProcessAsUserW(..., CREATE_SUSPENDED)`, binds a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), stamps Low-IL SACLs strictly on explicitly allowed paths, protects `.git`/`.sigillum` at Medium-IL (`S:(ML;OICI;NW;;;ME)`), and restores non-ephemeral paths to Medium-IL on `Drop` and partial-error rollback.
+  - **macOS (`macos.rs`, `kernel_macos_seatbelt`, zero `unsafe`):** Generates an ephemeral SBPL write-fence profile denying `file-write*` everywhere except canonicalized writable paths (re-denying `.git`/`.sigillum` last for Seatbelt last-match-wins precedence), spawns `/usr/bin/sandbox-exec -f <profile.sb> -- <binary>`, sets `process_group(0)`, and deletes `.sb` on `Drop`.
+  - **Linux (`linux.rs`, `kernel_linux_landlock`):** Invokes Linux Landlock LSM syscalls (`444`/`445`/`446`, ABI `v1..v3`) with file vs directory write masks, recursively splits any writable directory that is an ancestor of denied `.git`/`.sigillum` paths, and applies `PR_SET_PDEATHSIG(SIGKILL)`, `PR_SET_NO_NEW_PRIVS`, and `landlock_restrict_self` in an async-signal-safe `pre_exec`.
 - **`SandboxedRunner::verify_argv_edr_clean`**: Pre-spawn mechanical auditor rejecting banned bypass flags, newlines/NULs, arguments `> 512` bytes, and EDR-triggering markers (`cve-`, `reverse shell`, `shellcode`, `privilege escalation`, `exploit payload`, `mimikatz`, `invoke-expression`, `powershell -enc`, `-----begin`, `private key`).
 - **`SandboxedRunner::build_scrubbed_env`**: Constructs the allowlist applied after `Command::env_clear()`: minimal OS runtime vars, strictly allowlisted host API key (`ANTHROPIC_API_KEY`, `ANTIGRAVITY_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `LOCAL_MODEL_API_KEY`), and ephemeral `HOME`/`USERPROFILE`/`XDG_CONFIG_HOME`/`APPDATA`/`LOCALAPPDATA`/`TEMP`/`TMP`/`LEGATUS_SUBAGENT=1` pushed last so they can never be overwritten.
-- **`ProcessWatchdog::kill_process_tree`**: On Windows, invokes `taskkill.exe /F /T /PID <pid>` directly via `Command::new` WITHOUT `env_clear()` (setting `CREATE_NO_WINDOW` and `Stdio::null()`, bounded 8000 ms wait + liveness-gated retry) followed by `Child::kill()`; on Unix, sends `SIGKILL` to `-<pgid>`. Closes and bounds child pipe draining promptly on timeout so zero descendants survive under heavy CPU load.
+- **`ProcessWatchdog::apply_sandbox_paths`, `watch_kernel_child`, `watch_std_child` & `kill_process_tree`**: Computes exact writable/denied/ephemeral paths (routing `verify-ro` `CARGO_TARGET_DIR` into scratch), drives bounded `KernelChild` and `std::process::Child` watchdog loops, and terminates descendant trees atomically via Windows Job Object (or `taskkill.exe /F /T /PID` without `env_clear()` in `policy_only` mode) and Unix `-pgid` `SIGKILL`.
 
 ---
 

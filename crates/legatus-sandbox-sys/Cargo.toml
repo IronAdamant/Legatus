@@ -1,0 +1,16 @@
+# Minimal pure-std, zero-external-dependency OS kernel write-fence sandbox
+# launcher for Legatus (Windows Low-IL + Job Object, macOS Seatbelt, Linux Landlock).
+[package]
+name = "legatus-sandbox-sys"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+license = "MIT"
+publish = false
+description = "Zero-dependency OS-native kernel write-fence and process-tree sandbox launcher for Legatus."
+
+[dependencies]
+
+[dev-dependencies]
+
+[build-dependencies]

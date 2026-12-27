@@ -1,5 +1,9 @@
 # Legatus: standalone pure-std Rust stratified 3-tier cross-model headless
 # dispatcher and Lethal-Trifecta sandbox runner (Backend #19, lead-only).
+[workspace]
+members = [".", "crates/legatus-sandbox-sys"]
+resolver = "2"
+
 [package]
 name = "legatus"
 version = "0.1.0"
@@ -13,6 +17,7 @@ autobins = false
 default-run = "legatus"
 
 [dependencies]
+legatus-sandbox-sys = { path = "crates/legatus-sandbox-sys" }
 
 [dev-dependencies]
 

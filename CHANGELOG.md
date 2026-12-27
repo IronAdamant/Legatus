@@ -1,6 +1,19 @@
 # Changelog
 
-All notable changes to **Legatus** (Stratified 3-Tier Cross-Model Headless Dispatcher & Lethal-Trifecta Sandbox Runner — Backend `#19`, Lead-Only) are documented in this file.
+All notable changes to **Legatus** (Stratified 3-Tier Cross-Model Headless Dispatcher & OS-Native Kernel Write-Fence / Lethal-Trifecta Sandbox Runner — Backend `#19`, Lead-Only) are documented in this file.
+
+## [0.3.0] - 2026-12-27
+
+### Added
+- **Zero-Dependency, OS-Native Kernel Write-Fence Sandbox (`crates/legatus-sandbox-sys/`, Phase 1A):** Added a 2nd local workspace crate (`Cargo.lock` = 2 local packages, zero external crates, `#![deny(unsafe_op_in_unsafe_fn)]`) isolating OS kernel FFI while preserving `#![forbid(unsafe_code)]` across 100% of `legatus` core (`src/lib.rs`, `src/main.rs`, `src/bin/legatus-mcp.rs`):
+  - **Windows (`windows.rs` + `windows_abi.rs`):** Non-admin Low Integrity Level token (`S-1-16-4096` + `NO_WRITE_UP`) + `CreateProcessAsUserW(CREATE_SUSPENDED)` + Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), Low-IL SACLs strictly on explicitly allowed paths, Medium-IL protection on `.git`/`.sigillum`, and RAII Medium-IL restoration on `Drop` and partial-error rollback.
+  - **macOS (`macos.rs`, zero `unsafe`):** Built-in `/usr/bin/sandbox-exec` SBPL write-fence profile generator denying `file-write*` everywhere except canonicalized writable paths (re-denying `.git`/`.sigillum` last for last-match-wins precedence) with `process_group(0)` tree-kill and RAII `.sb` cleanup.
+  - **Linux (`linux.rs`):** Direct Landlock LSM syscalls (`444`/`445`/`446`, ABI `v1..v3`, file vs dir write masks, recursive ancestor splitting around `.git`/`.sigillum`) + async-signal-safe `pre_exec` (`PR_SET_PDEATHSIG(SIGKILL)`, `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`).
+- **CLI, MCP, Ledger & Readiness Integration (`src/sandbox.rs`, `src/sandbox_proc.rs`, `src/cli.rs`, `src/mcp.rs`, `src/dispatcher.rs`, `src/ledger.rs`, `src/ready.rs`):**
+  - Added `--sandbox <auto|kernel|policy>` (default `auto`) on `legatus run` and `"sandbox"` on MCP `legatus_dispatch`/`legatus_run`, recording exact `isolation_tier` (`kernel_windows_low_il | kernel_macos_seatbelt | kernel_linux_landlock | policy_only`) in `runs.jsonl` and dispatch JSON.
+  - `SandboxMode::Auto` downgrades to `policy_only` strictly on `SandboxSysError::Unsupported`, failing closed on forbidden roots (`InvalidSpec`) and spawn failures.
+  - Added 5th `tool_ledger` entry `"kernel-sandbox"` in `legatus ready` / `legatus_ready`.
+- **Live Kernel Integration Tests (`tests/kernel_sandbox.rs`, upgraded `tests/zero_deps.rs`):** Added 5 live OS-kernel tests proving `PermissionDenied` on outside-repo, repo-file, `.git/hooks/*`, and `.sigillum/spec-lock.manifest` writes, selective `readwrite --write-set` allowance, atomic grandchild tree-kill, and MCP `sandbox` parameter validation (**98/98** tests passing; 3-OS workspace clippy green).
 
 ## [0.1.0] - 2026-12-26
 

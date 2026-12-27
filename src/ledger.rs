@@ -49,6 +49,7 @@ pub struct RunRecord {
     pub worktree_clean_verified: bool,
     pub argv_edr_clean: bool,
     pub env_scrubbed: bool,
+    pub isolation_tier: String,
     pub wall_ms: u64,
     pub pid_group: Option<u32>,
     pub summary: String,
@@ -76,58 +77,41 @@ impl RunRecord {
 
     /// Serializes this run record to canonical RFC 8259 JSON.
     pub fn to_json(&self) -> JsonValue {
+        let s = |v: &str| JsonValue::Str(v.to_string());
+        let b = JsonValue::Bool;
         let mut fields = vec![
-            ("run_id", JsonValue::Str(self.run_id.clone())),
-            ("session_id", JsonValue::Str(self.session_id.clone())),
+            ("run_id", s(&self.run_id)),
+            ("session_id", s(&self.session_id)),
             ("wave_id", opt_str_json(self.wave_id.as_deref())),
             ("generation", JsonValue::Int(i64::from(self.generation))),
             ("tier", JsonValue::Int(i64::from(self.tier))),
-            ("role", JsonValue::Str(self.role.clone())),
-            ("envelope", JsonValue::Str(self.envelope.clone())),
-            (
-                "requested_host",
-                JsonValue::Str(self.requested_host.clone()),
-            ),
-            (
-                "effective_host",
-                JsonValue::Str(self.effective_host.clone()),
-            ),
-            (
-                "effective_model",
-                JsonValue::Str(self.effective_model.clone()),
-            ),
-            (
-                "fallback_triggered",
-                JsonValue::Bool(self.fallback_triggered),
-            ),
+            ("role", s(&self.role)),
+            ("envelope", s(&self.envelope)),
+            ("requested_host", s(&self.requested_host)),
+            ("effective_host", s(&self.effective_host)),
+            ("effective_model", s(&self.effective_model)),
+            ("fallback_triggered", b(self.fallback_triggered)),
             (
                 "fallback_reason",
                 opt_str_json(self.fallback_reason.as_deref()),
             ),
-            ("status", JsonValue::Str(self.status.clone())),
-            ("resumable", JsonValue::Bool(self.resumable)),
-            (
-                "stream_result_verified",
-                JsonValue::Bool(self.stream_result_verified),
-            ),
-            (
-                "worktree_clean_verified",
-                JsonValue::Bool(self.worktree_clean_verified),
-            ),
-            ("argv_edr_clean", JsonValue::Bool(self.argv_edr_clean)),
-            ("env_scrubbed", JsonValue::Bool(self.env_scrubbed)),
+            ("status", s(&self.status)),
+            ("resumable", b(self.resumable)),
+            ("stream_result_verified", b(self.stream_result_verified)),
+            ("worktree_clean_verified", b(self.worktree_clean_verified)),
+            ("argv_edr_clean", b(self.argv_edr_clean)),
+            ("env_scrubbed", b(self.env_scrubbed)),
+            ("isolation_tier", s(&self.isolation_tier)),
             (
                 "wall_ms",
                 JsonValue::Int(self.wall_ms.min(i64::MAX as u64) as i64),
             ),
             (
                 "pid_group",
-                match self.pid_group {
-                    Some(p) => JsonValue::Int(i64::from(p)),
-                    None => JsonValue::Null,
-                },
+                self.pid_group
+                    .map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
             ),
-            ("summary", JsonValue::Str(self.summary.clone())),
+            ("summary", s(&self.summary)),
             (
                 "timestamp_unix_ms",
                 JsonValue::Int(self.timestamp_unix_ms.min(i64::MAX as u64) as i64),

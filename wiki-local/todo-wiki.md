@@ -29,4 +29,11 @@
 - [x] Add `tests/stream_and_zero_reuse.rs` and `tests/conventions_and_mcp.rs`.
 - [x] Update `COMPLETE_PROJECT_DOCUMENTATION.md`, `LLM_Development.md`, `wiki-local/funcs-*.md`, and `wiki-local/versions/v0.2.0.md`.
 - [x] Pass `cargo fmt --check`, `cargo clippy --locked --all-targets -j 2 -- -D warnings`, `cargo test --locked -j 2`, `velum embed-check src/velum`, `cargo build --release --locked -j 2`, and `cargo install --path . --locked --force -j 2`.
-- [ ] External suite wiring (outside Legatus repo): register lead-only Backend `#19` in `Mem-Harness` `PreToolUse` and complete independent verifier audit.
+- [x] External suite wiring (outside Legatus repo): registered lead-only Backend `#19` in `Mem-Harness` `PreToolUse` and completed independent verifier & adversarial audits (`v0.2.1`–`v0.2.10`).
+
+## Phase 4 (1A) — Zero-Dependency OS-Native Kernel Write-Fence Sandbox (`v0.3.0`)
+- [x] Convert Legatus to 2-crate local workspace (`legatus` + `crates/legatus-sandbox-sys`) with zero external crates (`Cargo.lock` = 2 local packages, `#![forbid(unsafe_code)]` preserved across 100% of `legatus` core).
+- [x] Implement Windows non-admin Low-IL MIC + Job Object (`windows.rs`, `windows_abi.rs`), macOS zero-`unsafe` Seatbelt `/usr/bin/sandbox-exec` (`macos.rs`), and Linux direct Landlock LSM syscalls (`linux.rs`).
+- [x] Wire `--sandbox <auto|kernel|policy>`, `isolation_tier` in `runs.jsonl`, and 5th `kernel-sandbox` probe in `legatus ready` / `legatus_ready`.
+- [x] Add live OS kernel write-fence & atomic tree-kill tests (`tests/kernel_sandbox.rs`), upgrade `tests/zero_deps.rs`, and update `.github/workflows/ci.yml` for workspace-wide 3-OS CI.
+- [ ] Phase 2 (Deferred — advise user to restart AGY before starting): interactive CLI-only `legatus wrap` for primary agent sessions.

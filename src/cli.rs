@@ -19,6 +19,7 @@ use crate::velum::compact::{
     shape_json_items, shape_json_object, CompactConfig, DEFAULT_MAX_BYTES,
 };
 use crate::velum::json::JsonValue;
+use legatus_sandbox_sys::SandboxMode;
 
 /// Captured stdout/stderr and exit code returned by [`CliRunner::run`].
 #[derive(Debug, Clone)]
@@ -193,6 +194,7 @@ fn default_dispatch_params() -> DispatchParams {
         caller_tier: 0,
         project_root: None,
         allow_home_root: false,
+        sandbox_mode: SandboxMode::Auto,
         verbose: false,
     }
 }
@@ -246,6 +248,10 @@ fn apply_run_flag(
             p.caller_tier = raw as u8;
         }
         "--project-root" => p.project_root = Some(PathBuf::from(next_arg(args, i, f)?)),
+        "--sandbox" => {
+            let raw = next_arg(args, i, f)?;
+            p.sandbox_mode = SandboxMode::parse(&raw)?;
+        }
         "--stream-json" => p.stream_json_stdin = true,
         "--stage4-preflight" => p.stage4_preflight = true,
         "--allow-home-root" => p.allow_home_root = true,
@@ -487,7 +493,7 @@ fn help_text() -> String {
         "legatus {LEGATUS_VERSION} - Stratified Cross-Model Headless Dispatcher & Lethal-Trifecta Sandbox Runner\n\n\
 USAGE:\n\
   legatus ready [--project-root <dir>] [--allow-home-root] [--local-url <url>] [--wait-ms <ms>] [--verbose] [--json]\n\
-  legatus run --host <agy|claude|local> --role <role> --envelope <preset> --model <explicit-id> --prompt-file <path> [OPTIONS]\n\
+  legatus run --host <agy|claude|local> --role <role> --envelope <preset> --model <explicit-id> --prompt-file <path> [--sandbox <auto|kernel|policy>] [OPTIONS]\n\
   legatus envelope render --envelope <web-ro|readonly|verify-ro|readwrite> --host <agy|claude|local> [--write-set <paths>] [--json]\n\
   legatus envelope validate --file <path> [--json]\n\
   legatus runs [--limit <n>] [--project-root <dir>] [--allow-home-root] [--verbose] [--json]\n"

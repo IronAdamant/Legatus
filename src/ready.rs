@@ -158,7 +158,17 @@ impl ReadyProbe {
             )
         });
 
-        let tool_ledger = vec![agy, claude, local, git];
+        let kernel_probe = legatus_sandbox_sys::probe_kernel_support();
+        let kernel = AdapterProbe {
+            tool: "kernel-sandbox".to_string(),
+            status: if kernel_probe.supported {
+                ToolLedgerState::Pass
+            } else {
+                ToolLedgerState::UnsupportedEnv
+            },
+            evidence: kernel_probe.detail,
+        };
+        let tool_ledger = vec![agy, claude, local, git, kernel];
         let adapter_summary = summarize_adapters(&tool_ledger);
         let full_summary = format!("{ledger_summary} {adapter_summary}");
 

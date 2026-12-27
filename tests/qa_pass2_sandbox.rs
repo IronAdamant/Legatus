@@ -144,6 +144,8 @@ fn l_p2_1_cli_run_refuses_subagent_recursion_and_tier_escalation() {
             "MODE:OK",
             "--project-root",
             &repo.root.display().to_string(),
+            "--sandbox",
+            "policy",
             "--json",
         ])
         .stdin(Stdio::null())
@@ -212,6 +214,8 @@ fn l_p2_2_watchdog_kills_descendant_tree_promptly_under_cpu_load() {
                 "1",
                 "--project-root",
                 &repo.root.display().to_string(),
+                "--sandbox",
+                "policy",
                 "--json",
             ])
             .stdin(Stdio::null())

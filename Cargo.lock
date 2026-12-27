@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "legatus"
 version = "0.1.0"
+dependencies = [
+ "legatus-sandbox-sys",
+]
+
+[[package]]
+name = "legatus-sandbox-sys"
+version = "0.1.0"

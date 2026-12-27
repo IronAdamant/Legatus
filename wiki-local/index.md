@@ -21,7 +21,9 @@ flowchart TD
     router --> env["Least-Privilege Envelope Builder (src/envelope.rs)"]
     env -->|"web-ro / readonly / verify-ro / readwrite"| sandbox["Hardened Sandbox Runner (src/sandbox.rs)"]
     worktree["RAII Worktree & Git Integrity Guard (src/worktree.rs)"] --> sandbox
-    sandbox -->|"env_clear + Ephemeral HOME + EDR Staging + Stdio::null()"| child["Headless Worker CLI (agy / claude / local)"]
+    sandbox -->|"--sandbox auto/kernel"| ksys["OS Kernel Write-Fence TCB (crates/legatus-sandbox-sys)"]
+    ksys -->|"Windows Low-IL+Job / macOS Seatbelt / Linux Landlock"| child["Headless Worker CLI (agy / claude / local)"]
+    sandbox -->|"--sandbox policy fallback"| child
     child -->|"NDJSON stream-json"| stream["Strict Stream Result Parser (src/stream.rs)"]
     worktree -->|"Pre/Post git status --short"| ledger["Zero-Reuse Ratchet & Privacy-Scrubbed runs.jsonl (src/ledger.rs)"]
     stream --> ledger
@@ -56,6 +58,7 @@ flowchart TD
 | [versions/v0.2.8.md](versions/v0.2.8.md) | Embedded `Velum v0.3.4` core subset sync log (`2026-12-25`). |
 | [versions/v0.2.9.md](versions/v0.2.9.md) | Embedded `Velum v0.3.5` core subset sync + `C2-E2E-1` log (`2026-12-25`). |
 | [versions/v0.2.10.md](versions/v0.2.10.md) | Embedded `Velum v0.3.6` core subset sync log (`2026-12-25`). |
+| [versions/v0.3.0.md](versions/v0.3.0.md) | Phase 1A zero-dependency OS-native kernel write-fence sandbox (`2026-12-27`). |
 
 ---
 

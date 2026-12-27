@@ -26,6 +26,7 @@ use crate::velum::mcp::{
     ErrorClass, McpHandler, McpServerInfo, ToolAnnotations, ToolResult, ToolSpec,
 };
 use crate::velum::root::RootError;
+use legatus_sandbox_sys::SandboxMode;
 
 /// Lead-only MCP server handler for Legatus.
 #[derive(Debug, Clone, Default)]
@@ -126,11 +127,12 @@ impl McpHandler for LegatusMcpHandler {
                 ("stage4_preflight", "boolean"),
                 ("project_root", "string"),
                 ("allow_home_root", "boolean"),
+                ("sandbox", "string"),
                 ("verbose", "boolean"),
             ],
         );
         vec![
-            tool_spec("legatus_ready", "Probe 5-state HealthState for runs.jsonl and 5-state ToolLedgerState for agy, claude, local-model, and git.", ready_s, true),
+            tool_spec("legatus_ready", "Probe 5-state HealthState for runs.jsonl and 5-state ToolLedgerState for agy, claude, local-model, git, and kernel-sandbox.", ready_s, true),
             tool_spec("legatus_dispatch", "Lead-only: dispatch a sandboxed headless cross-model worker under strict 3-tier routing, Lethal-Trifecta envelope, env scrubbing, EDR staging, and NDJSON verification.", dispatch_s.clone(), false),
             tool_spec("legatus_run", "Lead-only alias for legatus_dispatch: dispatch a sandboxed headless worker.", dispatch_s, false),
             tool_spec("legatus_status", "Lead-only: inspect recent privacy-scrubbed runs.jsonl telemetry and Zero-Reuse resumable ratchet status.", status_s.clone(), true),
@@ -258,6 +260,10 @@ fn parse_dispatch_params(
         caller_tier: 0,
         project_root: opt_str_checked(args, "project_root")?.map(PathBuf::from),
         allow_home_root: opt_bool_checked(args, "allow_home_root", false)?,
+        sandbox_mode: match opt_str_checked(args, "sandbox")? {
+            Some(s) => SandboxMode::parse(&s)?,
+            None => SandboxMode::Auto,
+        },
         verbose: opt_bool_checked(args, "verbose", false)?,
     })
 }

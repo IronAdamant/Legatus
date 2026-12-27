@@ -9,13 +9,20 @@
 
 #[cfg(windows)]
 use std::env;
+use std::fs;
 use std::io::{Read, Write};
+use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use legatus_sandbox_sys::{IsolationTier, KernelChild, KernelSandboxSpec};
+
+use crate::envelope::EnvelopePreset;
+use crate::worktree::WorktreeGuard;
 
 #[cfg(windows)]
 const WINDOWS_TASKKILL_WAIT: Duration = Duration::from_millis(8_000);
@@ -138,6 +145,207 @@ impl ProcessWatchdog {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+
+    /// Populates kernel-writable paths, denied internal paths (`.git`/`.sigillum`),
+    /// ephemeral scratch roots, and `VerifyRo` cargo target env on `spec`.
+    pub fn apply_sandbox_paths(
+        spec: &mut KernelSandboxSpec,
+        project_root: &Path,
+        preset: EnvelopePreset,
+        write_set: &[String],
+        guard: &WorktreeGuard,
+    ) {
+        spec.writable_paths.push(guard.scratch_root.clone());
+        spec.ephemeral_writable_paths
+            .push(guard.scratch_root.clone());
+        spec.denied_write_paths.push(project_root.join(".git"));
+        spec.denied_write_paths.push(project_root.join(".sigillum"));
+        if preset == EnvelopePreset::ReadWrite && guard.worktree_path().is_none() {
+            for rel in write_set {
+                let full = project_root.join(rel);
+                if full.exists() {
+                    spec.writable_paths.push(full);
+                } else {
+                    let mut anc = full.parent();
+                    while let Some(p) = anc {
+                        if p.exists() {
+                            spec.writable_paths.push(p.to_path_buf());
+                            break;
+                        }
+                        if p == project_root {
+                            break;
+                        }
+                        anc = p.parent();
+                    }
+                }
+            }
+            let target_dir = project_root.join("target");
+            if target_dir.is_dir() {
+                spec.writable_paths.push(target_dir);
+            }
+        }
+        if let Some(wt) = guard.worktree_path() {
+            let wt_git = wt.join(".git");
+            if wt_git.exists() {
+                spec.denied_write_paths.push(wt_git);
+            }
+        }
+        if preset == EnvelopePreset::VerifyRo {
+            let ct = guard.scratch_root.join("cargo-target");
+            let _ = fs::create_dir_all(&ct);
+            spec.env_pairs
+                .push(("CARGO_TARGET_DIR".into(), ct.to_string_lossy().into_owned()));
+        }
+    }
+
+    /// Drives an already-spawned [`KernelChild`] to completion or watchdog timeout,
+    /// returning `(exit_code, stdout, stderr, timed_out, notification_triggered, wall_ms, tier)`.
+    pub fn watch_kernel_child(
+        mut child: KernelChild,
+        stdin_frame: Option<Vec<u8>>,
+        max_capture: usize,
+        timeout_dur: Duration,
+        notify_dur: Duration,
+    ) -> (i32, Vec<u8>, Vec<u8>, bool, bool, u64, IsolationTier) {
+        let tier = child.tier();
+        let started = Instant::now();
+        let stdin_writer =
+            stdin_frame.and_then(|b| child.take_stdin().map(|p| Self::spawn_writer(p, b)));
+        let out_cap = child
+            .take_stdout()
+            .map(|p| Self::spawn_reader(p, max_capture));
+        let err_cap = child
+            .take_stderr()
+            .map(|p| Self::spawn_reader(p, max_capture));
+
+        let notify_at = started.checked_add(notify_dur).unwrap_or(started);
+        let deadline = started.checked_add(timeout_dur).unwrap_or(started);
+        let (mut notified, mut timed_out) = (false, false);
+        let exit_opt = loop {
+            if !notified && Instant::now() >= notify_at {
+                notified = true;
+            }
+            match child.try_wait() {
+                Ok(Some(code)) => break Some(code),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) | Err(_) => {
+                    timed_out = true;
+                    child.kill_tree();
+                    break None;
+                }
+            }
+        };
+
+        let drain_until = if timed_out {
+            drop(stdin_writer);
+            Instant::now()
+                .checked_add(Duration::from_millis(150))
+                .unwrap_or_else(Instant::now)
+        } else {
+            if let Some((rx, h)) = stdin_writer {
+                if Self::wait_chan(&rx, deadline) {
+                    let _ = h.join();
+                }
+            }
+            deadline
+        };
+        let (stdout, out_eof) = Self::finish_pipe(out_cap, drain_until);
+        let (stderr, err_eof) = Self::finish_pipe(err_cap, drain_until);
+        if !out_eof || !err_eof {
+            timed_out = true;
+            child.kill_tree();
+        }
+        drop(child);
+        let code = if timed_out {
+            -1
+        } else {
+            exit_opt.unwrap_or(-1)
+        };
+        (
+            code,
+            stdout,
+            stderr,
+            timed_out,
+            notified,
+            started.elapsed().as_millis() as u64,
+            tier,
+        )
+    }
+
+    /// Drives an already-spawned `std::process::Child` to completion or watchdog timeout.
+    pub fn watch_std_child(
+        mut child: Child,
+        stdin_frame: Option<Vec<u8>>,
+        max_capture: usize,
+        timeout_dur: Duration,
+        notify_dur: Duration,
+    ) -> (i32, Vec<u8>, Vec<u8>, bool, bool, u64) {
+        let pid = child.id();
+        let started = Instant::now();
+        let stdin_writer =
+            stdin_frame.and_then(|b| child.stdin.take().map(|p| Self::spawn_writer(p, b)));
+        let out_cap = child
+            .stdout
+            .take()
+            .map(|p| Self::spawn_reader(p, max_capture));
+        let err_cap = child
+            .stderr
+            .take()
+            .map(|p| Self::spawn_reader(p, max_capture));
+
+        let notify_at = started.checked_add(notify_dur).unwrap_or(started);
+        let deadline = started.checked_add(timeout_dur).unwrap_or(started);
+        let (mut notified, mut timed_out) = (false, false);
+        let status = loop {
+            if !notified && Instant::now() >= notify_at {
+                notified = true;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) | Err(_) => {
+                    timed_out = true;
+                    Self::kill_process_tree(pid, Some(&mut child));
+                    break None;
+                }
+            }
+        };
+        let drain_until = if timed_out {
+            drop(stdin_writer);
+            Instant::now()
+                .checked_add(Duration::from_millis(150))
+                .unwrap_or_else(Instant::now)
+        } else {
+            if let Some((rx, h)) = stdin_writer {
+                if Self::wait_chan(&rx, deadline) {
+                    let _ = h.join();
+                }
+            }
+            deadline
+        };
+        let (stdout, out_eof) = Self::finish_pipe(out_cap, drain_until);
+        let (stderr, err_eof) = Self::finish_pipe(err_cap, drain_until);
+        if !out_eof || !err_eof {
+            timed_out = true;
+            Self::kill_process_tree(pid, None);
+        } else {
+            #[cfg(unix)]
+            Self::kill_process_tree(pid, None);
+        }
+        let code = if timed_out {
+            -1
+        } else {
+            status.and_then(|s| s.code()).unwrap_or(-1)
+        };
+        (
+            code,
+            stdout,
+            stderr,
+            timed_out,
+            notified,
+            started.elapsed().as_millis() as u64,
+        )
     }
 }
 
