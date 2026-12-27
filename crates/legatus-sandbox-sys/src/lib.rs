@@ -24,6 +24,8 @@ mod deny_placeholder;
 mod linux;
 #[cfg(target_os = "linux")]
 mod linux_ns;
+#[cfg(target_os = "linux")]
+mod linux_rules;
 #[cfg(target_os = "macos")]
 mod macos;
 mod policy;
@@ -372,6 +374,20 @@ pub fn wait_interactive_child(child: &mut std::process::Child) -> Result<i32, St
     {
         let st = child.wait().map_err(|e| e.to_string())?;
         Ok(st.code().unwrap_or(1))
+    }
+}
+
+/// Returns whether Linux can remount denied paths in an unprivileged user namespace.
+///
+/// Non-Linux hosts return `true` because they do not use this mount path.
+pub fn linux_deny_mounts_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_ns::userns_mounts_available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
     }
 }
 

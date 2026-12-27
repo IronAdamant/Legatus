@@ -199,3 +199,4 @@ Chronological, append-only engineering record for **Legatus** (Idea 2.5, Backend
 - macOS Seatbelt already allowed root creates and denied `.git` by last-match regex, including when `.git` was absent. Windows Low-IL already allowed root creates; placeholders close the non-Git `.git` create gap.
 - Added `tests/wrap_root_write.rs` and documented the Linux user-namespace requirement plus placeholder caveat.
 - Ubuntu CI failed because AppArmor blocked mounts inside unprivileged user namespaces (`Permission denied` on spawn). Linux CI now sets `kernel.apparmor_restrict_unprivileged_userns=0` before the test suite.
+- Stock Ubuntu must not require that sysctl. Landlock cannot allow writing a newly created root file while denying `.git`, so wrap now probes user-namespace mounts, uses remounts when they work, and otherwise falls back to ancestor-split Landlock with a one-line warning. Default CI no longer lifts AppArmor; a second Linux job does.

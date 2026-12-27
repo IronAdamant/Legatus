@@ -6,29 +6,31 @@
 //!   tools (works out-of-the-box on Arch Linux 6.x and Ubuntu kernels >= 5.13).
 //! - Restricts ONLY write/remove/make/refer/truncate filesystem flags while allowing
 //!   reads, executable libraries, TLS certs, and cloud APIs to function normally.
-//! - Builds the entire Landlock ruleset FD BEFORE `fork`. Writable directories keep
-//!   create/rename rights even when they contain denied children; those children are
-//!   remounted read-only in a private user/mount namespace (`linux_ns`) so `.git`
-//!   and `.sigillum` stay unwritable. `pre_exec` then applies `PR_SET_PDEATHSIG`,
-//!   `PR_SET_NO_NEW_PRIVS`, and `landlock_restrict_self`.
+//! - Builds the entire Landlock ruleset FD BEFORE `fork`. When user-namespace
+//!   mounts work, writable directories keep create/rename rights and denied
+//!   children are remounted read-only (`linux_ns`). When those mounts are blocked
+//!   (stock Ubuntu 23.10+ AppArmor), spawn falls back to Landlock-only ancestor
+//!   splitting so `.git` and `.sigillum` stay unwritable. `pre_exec` then applies
+//!   `PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS`, and `landlock_restrict_self`.
 
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::deny_placeholder::{materialize_missing_denied, remove_placeholders};
-use crate::linux_ns::{build_deny_mount_plan, enter_deny_mount_namespace};
+use crate::linux_ns::{build_deny_mount_plan, enter_deny_mount_namespace, userns_mounts_available};
+use crate::linux_rules::{
+    add_path_rule, add_writable_paths_full, add_writable_paths_respecting_denies,
+    canonicalize_best_effort, create_ruleset,
+};
 use crate::unix_signal::{exit_status_code, wait_interactive_child};
 use crate::{IsolationTier, KernelProbe, KernelSandboxSpec, SandboxSysError};
 
 type CInt = core::ffi::c_int;
 type CLong = core::ffi::c_long;
-type CChar = core::ffi::c_char;
 
 #[cfg(any(
     target_arch = "x86_64",
@@ -41,21 +43,12 @@ const SYS_LANDLOCK_CREATE_RULESET: CLong = 444;
     target_arch = "aarch64",
     target_arch = "riscv64"
 ))]
-const SYS_LANDLOCK_ADD_RULE: CLong = 445;
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64"
-))]
 const SYS_LANDLOCK_RESTRICT_SELF: CLong = 446;
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
-const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 const PR_SET_PDEATHSIG: CInt = 1;
 const PR_SET_NO_NEW_PRIVS: CInt = 38;
 const SIGKILL: CInt = 9;
-const O_PATH: CInt = 0x0020_0000;
-const O_CLOEXEC: CInt = 0x0008_0000;
 
 const FS_WRITE_FILE: u64 = 1 << 1;
 const FS_REMOVE_DIR: u64 = 1 << 4;
@@ -75,30 +68,10 @@ struct LandlockRulesetAttr {
     handled_access_fs: u64,
 }
 
-#[repr(C, packed)]
-struct LandlockPathBeneathAttr {
-    allowed_access: u64,
-    parent_fd: CInt,
-}
-
 extern "C" {
     fn syscall(num: CLong, ...) -> CLong;
-    fn open(path: *const CChar, flags: CInt) -> CInt;
     fn close(fd: CInt) -> CInt;
     fn prctl(option: CInt, arg2: CLong, arg3: CLong, arg4: CLong, arg5: CLong) -> CInt;
-}
-
-struct RawFdGuard(CInt);
-
-impl Drop for RawFdGuard {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            // SAFETY: `RawFdGuard` exclusively owns an open Linux file descriptor.
-            unsafe {
-                close(self.0);
-            }
-        }
-    }
 }
 
 /// Live Linux Landlock-sandboxed child handle with RAII pgid cleanup.
@@ -301,28 +274,38 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
             .iter()
             .map(|p| canonicalize_best_effort(p))
             .collect();
-
-        for raw in &spec.writable_paths {
-            let path = canonicalize_best_effort(raw);
-            if !path.exists() {
-                continue;
-            }
-            if denied.iter().any(|d| path == *d || path.starts_with(d)) {
-                continue;
-            }
-            let is_dir = fs::metadata(&path).is_ok_and(|m| m.is_dir());
-            let mask = if is_dir { dir_mask } else { file_mask };
-            if let Err(e) = add_path_rule(ruleset.0, &path, mask) {
-                remove_placeholders(&placeholders);
-                return Err(e);
-            }
-        }
-
         let mount_plan = build_deny_mount_plan(
             &spec.writable_paths,
             &spec.denied_write_paths,
             &spec.denied_unlink_paths,
         );
+        let use_deny_mounts = mount_plan.needs_mounts() && userns_mounts_available();
+        if mount_plan.needs_mounts() && !use_deny_mounts {
+            eprintln!(
+                "legatus wrap warning: Linux user-namespace mounts are unavailable; Landlock-only fallback keeps .git and .sigillum protected, but creating or renaming entries in a writable directory that contains them may fail"
+            );
+        }
+        let rules_result = if use_deny_mounts {
+            add_writable_paths_full(
+                ruleset.0,
+                &spec.writable_paths,
+                &denied,
+                dir_mask,
+                file_mask,
+            )
+        } else {
+            add_writable_paths_respecting_denies(
+                ruleset.0,
+                &spec.writable_paths,
+                &denied,
+                dir_mask,
+                file_mask,
+            )
+        };
+        if let Err(e) = rules_result {
+            remove_placeholders(&placeholders);
+            return Err(e);
+        }
         let ruleset_fd = ruleset.0;
         let mut cmd = Command::new(&spec.binary);
         cmd.args(&spec.args).current_dir(&spec.cwd).env_clear();
@@ -344,12 +327,14 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
                 .stderr(Stdio::piped());
         }
 
-        // SAFETY: `pre_exec` runs in the single-threaded post-fork child. It enters a
-        // private namespace, remounts denied paths, then applies Landlock on `ruleset_fd`.
+        // SAFETY: `pre_exec` runs in the single-threaded post-fork child. When deny
+        // mounts are active it remounts denied paths, then applies Landlock.
         unsafe {
             cmd.pre_exec(move || {
                 let _ = prctl(PR_SET_PDEATHSIG, SIGKILL as CLong, 0, 0, 0);
-                enter_deny_mount_namespace(&mount_plan)?;
+                if use_deny_mounts {
+                    enter_deny_mount_namespace(&mount_plan)?;
+                }
                 if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -380,95 +365,6 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
             placeholders,
         })
     }
-}
-
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64"
-))]
-fn create_ruleset(handled_access_fs: u64) -> Result<RawFdGuard, SandboxSysError> {
-    let attr = LandlockRulesetAttr { handled_access_fs };
-    // SAFETY: `attr` matches `struct landlock_ruleset_attr` in Linux UAPI.
-    let fd = unsafe {
-        syscall(
-            SYS_LANDLOCK_CREATE_RULESET,
-            &attr as *const LandlockRulesetAttr,
-            core::mem::size_of::<LandlockRulesetAttr>(),
-            0u32,
-        )
-    };
-    if fd < 0 {
-        return Err(SandboxSysError::SpawnFailed(format!(
-            "landlock_create_ruleset failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    Ok(RawFdGuard(fd as CInt))
-}
-
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64"
-))]
-fn add_path_rule(
-    ruleset_fd: CInt,
-    path: &Path,
-    allowed_access: u64,
-) -> Result<(), SandboxSysError> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        SandboxSysError::InvalidSpec(format!("NUL byte in path '{}'", path.display()))
-    })?;
-    // SAFETY: Opens `O_PATH | O_CLOEXEC` descriptor for Landlock rule registration and closes on Drop.
-    let raw_fd = unsafe { open(c_path.as_ptr(), O_PATH | O_CLOEXEC) };
-    if raw_fd < 0 {
-        return Err(SandboxSysError::SpawnFailed(format!(
-            "open('{}') for Landlock failed: {}",
-            path.display(),
-            io::Error::last_os_error()
-        )));
-    }
-    let fd_guard = RawFdGuard(raw_fd);
-    let rule = LandlockPathBeneathAttr {
-        allowed_access,
-        parent_fd: fd_guard.0,
-    };
-    // SAFETY: `rule` matches packed `struct landlock_path_beneath_attr` in Linux UAPI.
-    let ret = unsafe {
-        syscall(
-            SYS_LANDLOCK_ADD_RULE,
-            ruleset_fd as CLong,
-            LANDLOCK_RULE_PATH_BENEATH as CLong,
-            &rule as *const LandlockPathBeneathAttr,
-            0u32,
-        )
-    };
-    if ret != 0 {
-        return Err(SandboxSysError::SpawnFailed(format!(
-            "landlock_add_rule('{}') failed: {}",
-            path.display(),
-            io::Error::last_os_error()
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64"
-))]
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(path) {
-        return c;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(cp) = fs::canonicalize(parent) {
-            return cp.join(name);
-        }
-    }
-    path.to_path_buf()
 }
 
 fn kill_unix_tree(root: u32) {

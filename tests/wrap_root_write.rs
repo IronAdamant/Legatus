@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use legatus::velum::crypto::id_hex;
-use legatus_sandbox_sys::probe_kernel_support;
+use legatus_sandbox_sys::{linux_deny_mounts_available, probe_kernel_support};
 
 const ROOT_PROBE_SRC: &str = r##"
 use std::env;
@@ -125,6 +125,20 @@ fn skip_nested_low_il() -> bool {
             .contains("below Medium Integrity Level")
 }
 
+fn linux_root_writes_required() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    if env::var_os("LEGATUS_REQUIRE_LINUX_ROOT_WRITE").is_some() {
+        assert!(
+            linux_deny_mounts_available(),
+            "LEGATUS_REQUIRE_LINUX_ROOT_WRITE needs unprivileged user-namespace mounts"
+        );
+        return true;
+    }
+    linux_deny_mounts_available()
+}
+
 #[test]
 fn wrap_rw_git_root_allows_create_rename_delete_and_blocks_git() {
     if skip_nested_low_il() {
@@ -166,18 +180,81 @@ fn wrap_rw_git_root_allows_create_rename_delete_and_blocks_git() {
         String::from_utf8_lossy(&out.stderr)
     );
     let body = fs::read_to_string(&report).expect("read root report");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if linux_root_writes_required() {
+        assert_eq!(
+            body, "create=OK,mkdir=OK,rename=OK,delete=OK,git=DENIED",
+            "root write fence mismatch: {body}"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.root.join("new_root.txt")).unwrap(),
+            "created\n"
+        );
+        assert!(repo.root.join("new_root_dir").is_dir());
+        assert!(repo.root.join("rename_dst.txt").is_file());
+        assert!(!repo.root.join("rename_src.txt").exists());
+        assert!(!repo.root.join("delete_me.txt").exists());
+    } else {
+        assert!(
+            body.contains("git=DENIED"),
+            "Landlock fallback must keep .git unwritable: {body}"
+        );
+        assert!(
+            stderr.contains("Landlock-only fallback"),
+            "stock Ubuntu fallback must warn instead of failing wrap: {stderr}"
+        );
+    }
     assert_eq!(
-        body, "create=OK,mkdir=OK,rename=OK,delete=OK,git=DENIED",
-        "root write fence mismatch: {body}"
+        fs::read_to_string(repo.root.join(".git").join("config")).unwrap(),
+        orig_cfg
     );
-    assert_eq!(
-        fs::read_to_string(repo.root.join("new_root.txt")).unwrap(),
-        "created\n"
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wrap_rw_linux_landlock_fallback_keeps_git_denied() {
+    if skip_nested_low_il() {
+        return;
+    }
+    let repo = common::TempGitRepo::new("wrap-root-fallback");
+    fs::write(repo.root.join("rename_src.txt"), "rename-me\n").unwrap();
+    fs::write(repo.root.join("delete_me.txt"), "delete-me\n").unwrap();
+    let orig_cfg = fs::read_to_string(repo.root.join(".git").join("config")).unwrap();
+    fs::create_dir_all(repo.root.join("src")).unwrap();
+    let report = repo.root.join("src").join("report.txt");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_legatus"))
+        .env("LEGATUS_LINUX_LANDLOCK_FALLBACK", "1")
+        .args([
+            "wrap",
+            "--rw",
+            &repo.root.display().to_string(),
+            "--cwd",
+            &repo.root.display().to_string(),
+            "--",
+            &root_probe_bin().display().to_string(),
+            &repo.root.display().to_string(),
+            &report.display().to_string(),
+            "git",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run wrap fallback probe");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "fallback wrap failed: code={:?} stderr={stderr}",
+        out.status.code()
     );
-    assert!(repo.root.join("new_root_dir").is_dir());
-    assert!(repo.root.join("rename_dst.txt").is_file());
-    assert!(!repo.root.join("rename_src.txt").exists());
-    assert!(!repo.root.join("delete_me.txt").exists());
+    let body = fs::read_to_string(&report).expect("read fallback report");
+    assert!(
+        body.contains("git=DENIED"),
+        "fallback must keep .git unwritable: {body}"
+    );
+    assert!(
+        stderr.contains("Landlock-only fallback"),
+        "fallback must emit the one-line warning: {stderr}"
+    );
     assert_eq!(
         fs::read_to_string(repo.root.join(".git").join("config")).unwrap(),
         orig_cfg

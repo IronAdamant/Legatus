@@ -8,7 +8,10 @@
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 type CInt = core::ffi::c_int;
 type CChar = core::ffi::c_char;
@@ -94,6 +97,63 @@ pub(crate) fn build_deny_mount_plan(
         uid: unsafe { getuid() },
         gid: unsafe { getgid() },
     }
+}
+
+impl DenyMountPlan {
+    pub(crate) fn needs_mounts(&self) -> bool {
+        !self.write_denied.is_empty() || !self.unlink_only.is_empty()
+    }
+}
+
+/// Returns whether this host can create an unprivileged user namespace and mount in it.
+///
+/// Stock Ubuntu 23.10+ AppArmor often allows the namespace but denies the mount.
+/// `LEGATUS_LINUX_LANDLOCK_FALLBACK` forces the Landlock-only path for tests.
+pub(crate) fn userns_mounts_available() -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(probe_userns_mounts)
+}
+
+fn probe_userns_mounts() -> bool {
+    if std::env::var_os("LEGATUS_LINUX_LANDLOCK_FALLBACK").is_some() {
+        return false;
+    }
+    let true_bin = if Path::new("/bin/true").is_file() {
+        "/bin/true"
+    } else if Path::new("/usr/bin/true").is_file() {
+        "/usr/bin/true"
+    } else {
+        return false;
+    };
+    let uid = unsafe { getuid() };
+    let gid = unsafe { getgid() };
+    let mut cmd = Command::new(true_bin);
+    cmd.env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `pre_exec` runs in the single-threaded probe child before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            write_proc_file(b"/proc/self/setgroups\0", b"deny")?;
+            write_self_maps(uid, gid)?;
+            if mount(
+                core::ptr::null(),
+                ROOT_SLASH.as_ptr().cast(),
+                core::ptr::null(),
+                MS_REC | MS_PRIVATE,
+                core::ptr::null(),
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    matches!(cmd.status(), Ok(status) if status.success())
 }
 
 /// Enters a private userns/mount ns, binds denied paths, then restores the original uid.
