@@ -25,6 +25,7 @@ use legatus::mcp::LegatusMcpHandler;
 use legatus::velum::crypto::id_hex;
 use legatus::velum::json::JsonValue;
 use legatus::velum::mcp::{handle_jsonrpc_line, Access};
+use legatus::wrap_preset::WrapPreset;
 use legatus_sandbox_sys::probe_kernel_support;
 
 const WRAP_PROBE_SRC: &str = r##"
@@ -440,5 +441,199 @@ fn wrap_live_kernel_fences_writes_propagates_exit_code_and_guards_git() {
         .expect("run live wrap exit 42");
     assert_eq!(exit42.status.code(), Some(42));
 
+    // 4. macOS Seatbelt PTY allocation regression: `/usr/bin/script` allocates a
+    //    real PTY (`/dev/ptmx` + `/dev/ttysN`) inside the write-fence without
+    //    weakening filesystem confinement.
+    #[cfg(target_os = "macos")]
+    {
+        let pty_out = Command::new(legatus_bin)
+            .args([
+                "wrap",
+                "--rw",
+                &src_dir.display().to_string(),
+                "--cwd",
+                &repo.root.display().to_string(),
+                "--",
+                "/usr/bin/script",
+                "-q",
+                "/dev/null",
+                "/bin/echo",
+                "MACOS_SEATBELT_PTY_OK",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run macOS PTY check inside legatus wrap");
+        let stdout = String::from_utf8_lossy(&pty_out.stdout);
+        let stderr = String::from_utf8_lossy(&pty_out.stderr);
+        assert!(
+            pty_out.status.success() && stdout.contains("MACOS_SEATBELT_PTY_OK"),
+            "macOS Seatbelt wrap must permit PTY allocation: code={:?} stdout={stdout} stderr={stderr}",
+            pty_out.status.code()
+        );
+    }
+
     let _ = fs::remove_file(&outside_canary);
+}
+
+#[test]
+fn wrap_presets_resolve_narrow_paths_and_refuse_poisoned_env_overrides() {
+    // 1. Parser accepts valid names/aliases and rejects invalid or empty values.
+    assert_eq!(WrapPreset::parse("agy").unwrap(), WrapPreset::Agy);
+    assert_eq!(WrapPreset::parse("CLAUDE").unwrap(), WrapPreset::Claude);
+    assert_eq!(
+        WrapPreset::parse("mem-harness").unwrap(),
+        WrapPreset::MemHarness
+    );
+    assert!(WrapPreset::parse("unknown").is_err());
+
+    let bad_preset = CliRunner.run(&[
+        "wrap".into(),
+        "--preset".into(),
+        "nonexistent".into(),
+        "--".into(),
+        "echo".into(),
+    ]);
+    assert_eq!(bad_preset.exit_code, 2);
+
+    let empty_second = CliRunner.run(&[
+        "wrap".into(),
+        "--preset".into(),
+        "agy".into(),
+        "--preset".into(),
+        ",".into(),
+        "--".into(),
+        "echo".into(),
+    ]);
+    assert_eq!(empty_second.exit_code, 2);
+
+    // 2. Deterministic resolution against a synthetic `$HOME`: only narrow
+    //    existing subpaths are granted; sensitive configs/keychains/bins stay excluded.
+    let fake_home = env::temp_dir().join(format!("legatus-preset-home-{}", id_hex(6)));
+    let agy_cli = fake_home.join(".gemini").join("antigravity-cli");
+    let agy_cfg = fake_home.join(".gemini").join("config");
+    let mh_projects = fake_home.join(".mem-harness").join("projects");
+    let mh_schema = fake_home.join(".mem-harness").join("schema-cache");
+    let mh_bin = fake_home.join(".mem-harness").join("bin");
+    let mnema_dir = fake_home.join(".mnema");
+    let claude_dir = fake_home.join(".claude");
+    let keychains = fake_home.join("Library").join("Keychains");
+    for d in [
+        &agy_cli,
+        &agy_cfg,
+        &mh_projects,
+        &mh_schema,
+        &mh_bin,
+        &mnema_dir,
+        &claude_dir,
+        &keychains,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    let mac_agy_support = fake_home
+        .join("Library")
+        .join("Application Support")
+        .join("antigravity");
+    #[cfg(target_os = "macos")]
+    fs::create_dir_all(&mac_agy_support).unwrap();
+
+    let resolved = WrapPreset::resolve_with_env(
+        &[WrapPreset::Agy, WrapPreset::Claude, WrapPreset::MemHarness],
+        |k| match k {
+            "HOME" | "USERPROFILE" => Some(fake_home.clone()),
+            _ => None,
+        },
+    )
+    .expect("resolve presets");
+
+    assert!(resolved.writable_dirs.contains(&agy_cli));
+    assert!(resolved.writable_dirs.contains(&claude_dir));
+    assert!(resolved.writable_dirs.contains(&mh_projects));
+    assert!(resolved.writable_dirs.contains(&mh_schema));
+    assert!(resolved.writable_dirs.contains(&mnema_dir));
+    #[cfg(target_os = "macos")]
+    assert!(resolved.writable_dirs.contains(&mac_agy_support));
+    // Sensitive parents/dirs MUST NEVER be included.
+    assert!(!resolved.writable_dirs.contains(&fake_home));
+    assert!(!resolved.writable_dirs.contains(&fake_home.join(".gemini")));
+    assert!(!resolved.writable_dirs.contains(&agy_cfg));
+    assert!(!resolved
+        .writable_dirs
+        .contains(&fake_home.join(".mem-harness")));
+    assert!(!resolved.writable_dirs.contains(&mh_bin));
+    assert!(!resolved.writable_dirs.contains(&keychains));
+    // Missing optional subpaths are recorded in skipped_missing and not created.
+    assert!(!resolved.skipped_missing.is_empty());
+    for missing in &resolved.skipped_missing {
+        assert!(!missing.exists());
+    }
+
+    // 3. Dry-run JSON surfaces presets, preset_paths, and preset_skipped_missing.
+    let repo = common::TempGitRepo::new("wrap-preset-dryrun");
+    let dry = CliRunner.run(&[
+        "wrap".into(),
+        "--rw".into(),
+        repo.root.display().to_string(),
+        "--cwd".into(),
+        repo.root.display().to_string(),
+        "--preset".into(),
+        "agy,mem-harness".into(),
+        "--dry-run".into(),
+        "--json".into(),
+        "--".into(),
+        "agy".into(),
+    ]);
+    assert_eq!(
+        dry.exit_code, 0,
+        "stdout={} stderr={}",
+        dry.stdout, dry.stderr
+    );
+    let dj = JsonValue::parse(dry.stdout.trim()).expect("preset dry-run json");
+    let preset_names: Vec<&str> = dj
+        .get("presets")
+        .and_then(JsonValue::as_array)
+        .expect("presets array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(preset_names, vec!["agy", "mem-harness"]);
+    assert!(dj
+        .get("preset_paths")
+        .and_then(JsonValue::as_array)
+        .is_some());
+    assert!(dj
+        .get("preset_skipped_missing")
+        .and_then(JsonValue::as_array)
+        .is_some());
+
+    // 4. Poisoned env override (pointing a preset env var at $HOME or OS root)
+    //    MUST fail closed through `validate_spec` / `validate_rw_paths`.
+    let legatus_bin = env!("CARGO_BIN_EXE_legatus");
+    let poisoned = if cfg!(windows) { r"C:\Windows" } else { "/etc" };
+    let poison_out = Command::new(legatus_bin)
+        .args([
+            "wrap",
+            "--cwd",
+            &repo.root.display().to_string(),
+            "--preset",
+            "mem-harness",
+            "--dry-run",
+            "--json",
+            "--",
+            "echo",
+        ])
+        .env("MEM_HARNESS_DATA_DIR", poisoned)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run poisoned preset check");
+    assert_eq!(
+        poison_out.status.code(),
+        Some(1),
+        "poisoned preset env override MUST fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&poison_out.stdout),
+        String::from_utf8_lossy(&poison_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&poison_out.stdout).contains("policy_refused"));
+
+    let _ = fs::remove_dir_all(&fake_home);
 }

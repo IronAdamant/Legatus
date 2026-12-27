@@ -73,13 +73,13 @@ Legatus **never** downloads or installs AI runtimes on its own—it reports hone
   ```sh
   legatus run --host agy --role forager --envelope readonly --sandbox kernel --model <explicit-model-id> --prompt-file notes/review.md --json
   ```
-- **Wrap an interactive AI session in an OS write fence** (lets you run `agy` or `claude` interactively in your terminal while the OS blocks writes anywhere outside the folders you explicitly allow; keeps `.git` and `.sigillum` protected by default, or add `--allow-git-write` to permit commits while still blocking `.git/hooks`, `.git/config`, and `.sigillum`):
+- **Wrap an interactive AI session in an OS write fence** (lets you run `agy` or `claude` interactively in your terminal while the OS blocks writes anywhere outside the folders you explicitly allow; supports repeatable/comma-separated `--preset agy,mem-harness` or `--preset claude` to add only narrow existing OS state/cache subpaths without granting `$HOME` or macOS Keychains; keeps `.git` and `.sigillum` protected by default, or add `--allow-git-write` to permit commits while still blocking `.git/hooks`, `.git/config`, and `.sigillum`):
   ```sh
-  legatus wrap --rw "D:\Coding Projects\MyApp" --rw "%USERPROFILE%\.gemini\antigravity-cli" -- agy
+  legatus wrap --rw /path/to/MyApp --preset agy,mem-harness -- agy --no-server
   ```
 - **Preview a wrapped sandbox plan without launching anything:**
   ```sh
-  legatus wrap --rw . --dry-run --json -- agy
+  legatus wrap --rw . --preset agy,mem-harness --dry-run --json -- agy
   ```
 - **See recent helper runs** (including which isolation tier ran, with secrets automatically scrubbed from logs):
   ```sh

@@ -31,6 +31,7 @@ use crate::path_guard::{
 use crate::velum::crypto::id_hex;
 use crate::velum::json::JsonValue;
 use crate::velum::root::{has_ntfs_ads, is_windows_drive_relative, strip_verbatim_prefix};
+use crate::wrap_preset::{ResolvedWrapPresets, WrapPreset};
 
 struct ScratchDirGuard(PathBuf);
 
@@ -55,6 +56,7 @@ impl Drop for ScratchDirGuard {
 
 struct WrapConfig {
     rw_paths: Vec<PathBuf>,
+    presets: Vec<WrapPreset>,
     cwd: Option<PathBuf>,
     allow_git_write: bool,
     sandbox_mode: SandboxMode,
@@ -106,7 +108,14 @@ impl InteractiveWrapper {
             Err(m) => return policy_err(cfg.json_mode, &m),
         };
 
-        let validated_rw = match validate_rw_paths(&cfg.rw_paths) {
+        let resolved_presets = match WrapPreset::resolve_host(&cfg.presets) {
+            Ok(p) => p,
+            Err(m) => return policy_err(cfg.json_mode, &m),
+        };
+        let mut combined_rw = cfg.rw_paths.clone();
+        combined_rw.extend(resolved_presets.writable_dirs.iter().cloned());
+
+        let validated_rw = match validate_rw_paths(&combined_rw) {
             Ok(paths) => paths,
             Err(m) => return policy_err(cfg.json_mode, &m),
         };
@@ -146,7 +155,7 @@ impl InteractiveWrapper {
         }
 
         if cfg.dry_run {
-            return render_dry_run(&cfg, &spec, &probe);
+            return render_dry_run(&cfg, &spec, &probe, &resolved_presets);
         }
 
         match spawn(&spec) {
@@ -187,6 +196,7 @@ impl InteractiveWrapper {
 
 fn parse_wrap_args(args: &[String]) -> Result<WrapConfig, (u8, String)> {
     let mut rw_paths = Vec::new();
+    let mut presets = Vec::new();
     let mut cwd: Option<PathBuf> = None;
     let mut allow_git_write = false;
     let mut sandbox_mode = SandboxMode::Kernel;
@@ -207,6 +217,13 @@ fn parse_wrap_args(args: &[String]) -> Result<WrapConfig, (u8, String)> {
                     .get(i)
                     .ok_or_else(|| (2, format!("missing directory for {tok}")))?;
                 rw_paths.push(PathBuf::from(val));
+            }
+            "--preset" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| (2, "missing value for --preset".to_string()))?;
+                WrapPreset::parse_csv_into(val, &mut presets).map_err(|e| (2, e))?;
             }
             "--cwd" => {
                 i += 1;
@@ -255,6 +272,7 @@ fn parse_wrap_args(args: &[String]) -> Result<WrapConfig, (u8, String)> {
     }
     Ok(WrapConfig {
         rw_paths,
+        presets,
         cwd,
         allow_git_write,
         sandbox_mode,
@@ -411,16 +429,20 @@ fn render_dry_run(
     cfg: &WrapConfig,
     spec: &KernelSandboxSpec,
     probe: &legatus_sandbox_sys::KernelProbe,
+    presets: &ResolvedWrapPresets,
 ) -> CliOutcome {
-    let writable_json: Vec<JsonValue> = spec
-        .writable_paths
+    let to_arr = |paths: &[PathBuf]| -> JsonValue {
+        JsonValue::Array(
+            paths
+                .iter()
+                .map(|p| JsonValue::Str(p.to_string_lossy().replace('\\', "/")))
+                .collect(),
+        )
+    };
+    let preset_names: Vec<JsonValue> = cfg
+        .presets
         .iter()
-        .map(|p| JsonValue::Str(p.to_string_lossy().replace('\\', "/")))
-        .collect();
-    let denied_json: Vec<JsonValue> = spec
-        .denied_write_paths
-        .iter()
-        .map(|p| JsonValue::Str(p.to_string_lossy().replace('\\', "/")))
+        .map(|p| JsonValue::Str(p.as_str().into()))
         .collect();
     let payload = JsonValue::object(vec![
         ("schema_version", JsonValue::Int(1)),
@@ -435,6 +457,9 @@ fn render_dry_run(
         ("isolation_tier", JsonValue::Str(probe.tier.as_str().into())),
         ("kernel_detail", JsonValue::Str(probe.detail.clone())),
         ("allow_git_write", JsonValue::Bool(cfg.allow_git_write)),
+        ("presets", JsonValue::Array(preset_names)),
+        ("preset_paths", to_arr(&presets.writable_dirs)),
+        ("preset_skipped_missing", to_arr(&presets.skipped_missing)),
         (
             "cwd",
             JsonValue::Str(spec.cwd.to_string_lossy().replace('\\', "/")),
@@ -443,17 +468,18 @@ fn render_dry_run(
             "target_binary",
             JsonValue::Str(spec.binary.to_string_lossy().into_owned()),
         ),
-        ("writable_paths", JsonValue::Array(writable_json)),
-        ("denied_write_paths", JsonValue::Array(denied_json)),
+        ("writable_paths", to_arr(&spec.writable_paths)),
+        ("denied_write_paths", to_arr(&spec.denied_write_paths)),
     ]);
     let stdout = if cfg.json_mode {
         format!("{}\n", payload.to_json_string())
     } else {
         format!(
-            "legatus wrap (dry-run): tier={} mode={} allow_git_write={} writable={} denied={} cmd={}\n",
+            "legatus wrap (dry-run): tier={} mode={} allow_git_write={} presets={} writable={} denied={} cmd={}\n",
             probe.tier.as_str(),
             cfg.sandbox_mode.as_str(),
             cfg.allow_git_write,
+            cfg.presets.len(),
             spec.writable_paths.len(),
             spec.denied_write_paths.len(),
             spec.binary.display()
@@ -496,11 +522,16 @@ fn policy_err(json_mode: bool, detail: &str) -> CliOutcome {
 fn wrap_help_text() -> String {
     "legatus wrap - Interactive OS-Kernel Write-Fence Wrapper (CLI-only)\n\n\
 USAGE:\n\
-  legatus wrap [--rw <dir>...] [--allow-write <dir>...] [--cwd <dir>] [--allow-git-write] [--sandbox <kernel|auto>] [--dry-run] [--json] -- <CMD> [ARGS...]\n\n\
+  legatus wrap [--rw <dir>...] [--allow-write <dir>...] [--preset <agy|claude|mem-harness>...] [--cwd <dir>] [--allow-git-write] [--sandbox <kernel|auto>] [--dry-run] [--json] -- <CMD> [ARGS...]\n\n\
+PRESETS (repeatable or comma-separated; adds only existing narrow subpaths):\n\
+  agy          CLI state (~/.gemini/antigravity-cli + OS app-support/cache; keeps ~/.gemini/config read-only)\n\
+  claude       CLI state (~/.claude + OS claude-cli-nodejs cache; never grants macOS Keychains)\n\
+  mem-harness  External data/cache/state dirs (~/.mem-harness/{projects,schema-cache}, OS cache, vigil, mnema, probatio; keeps harness.json & bin read-only)\n\n\
 NOTES:\n\
   - Inherits your interactive terminal TTY and host environment so cloud CLIs (agy, claude) work natively.\n\
-  - Enforces OS-native kernel write-fencing (Windows Low-IL + Job Object, macOS Seatbelt, Linux Landlock).\n\
+  - Enforces OS-native kernel write-fencing (Windows Low-IL + Job Object, macOS Seatbelt + PTY devices, Linux Landlock).\n\
   - Refuses $HOME, filesystem roots, OS system dirs, and direct .git/.sigillum targets.\n\
-  - Protects .sigillum and .git/hooks/.git/config unconditionally (and all of .git unless --allow-git-write).\n"
+  - Protects .sigillum and .git/hooks/.git/config unconditionally (and all of .git unless --allow-git-write).\n\
+  - Tip (macOS): pass `-- agy --no-server` to keep AGY's language server inside Seatbelt; for Claude use `claude setup-token` or `ANTHROPIC_API_KEY`.\n"
         .to_string()
 }

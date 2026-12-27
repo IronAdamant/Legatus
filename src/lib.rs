@@ -25,3 +25,4 @@ pub mod stream;
 pub mod velum;
 pub mod worktree;
 pub mod wrap;
+pub mod wrap_preset;

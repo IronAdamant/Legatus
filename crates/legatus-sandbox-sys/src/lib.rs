@@ -457,7 +457,7 @@ pub fn render_seatbelt_profile(
     denied_write_paths: &[PathBuf],
 ) -> Result<String, SandboxSysError> {
     let mut out = String::from(
-        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n  (literal \"/dev/null\")\n  (literal \"/dev/tty\")\n  (literal \"/dev/dtracehelper\")\n",
+        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n  (literal \"/dev/null\")\n  (literal \"/dev/tty\")\n  (literal \"/dev/dtracehelper\")\n  (literal \"/dev/ptmx\")\n  (regex #\"^/dev/ttys[0-9]+$\")\n",
     );
     for (path, is_dir) in writable_paths {
         let escaped = escape_sbpl_path(path)?;

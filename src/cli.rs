@@ -495,7 +495,7 @@ fn help_text() -> String {
 USAGE:\n\
   legatus ready [--project-root <dir>] [--allow-home-root] [--local-url <url>] [--wait-ms <ms>] [--verbose] [--json]\n\
   legatus run --host <agy|claude|local> --role <role> --envelope <preset> --model <explicit-id> --prompt-file <path> [--sandbox <auto|kernel|policy>] [OPTIONS]\n\
-  legatus wrap [--rw <dir>...] [--cwd <dir>] [--allow-git-write] [--sandbox <kernel|auto>] [--dry-run] [--json] -- <CMD> [ARGS...]\n\
+  legatus wrap [--rw <dir>...] [--preset <agy|claude|mem-harness>...] [--cwd <dir>] [--allow-git-write] [--sandbox <kernel|auto>] [--dry-run] [--json] -- <CMD> [ARGS...]\n\
   legatus envelope render --envelope <web-ro|readonly|verify-ro|readwrite> --host <agy|claude|local> [--write-set <paths>] [--json]\n\
   legatus envelope validate --file <path> [--json]\n\
   legatus runs [--limit <n>] [--project-root <dir>] [--allow-home-root] [--verbose] [--json]\n"

@@ -210,6 +210,12 @@ fn sandbox_sys_unit_quoting_seatbelt_and_forbidden_roots() {
         "explicit .sigillum deny MUST appear after allow block (Seatbelt last-match-wins): {sb}"
     );
     assert!(sb.contains("(literal \"/private/tmp/one.txt\")"));
+    let ptmx_pos = sb.find("(literal \"/dev/ptmx\")").expect("ptmx allow rule");
+    let ttys_pos = sb
+        .find("(regex #\"^/dev/ttys[0-9]+$\")")
+        .expect("ttys allow rule");
+    assert!(ptmx_pos > allow_pos && ptmx_pos < final_deny_pos);
+    assert!(ttys_pos > allow_pos && ttys_pos < final_deny_pos);
 
     assert_eq!(SandboxMode::parse("auto").unwrap(), SandboxMode::Auto);
     assert_eq!(SandboxMode::parse("KERNEL").unwrap(), SandboxMode::Kernel);
