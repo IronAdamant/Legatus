@@ -2,7 +2,7 @@
 //! for `legatus-sandbox-sys` policy validation (zero `unsafe`).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Returns `true` when `path` uses a Windows NT object-manager/device/volume
 /// namespace (`\??\`, `\\?\GLOBALROOT\`, `\\?\Volume{...}\`, non-drive `\\.\`
@@ -135,6 +135,26 @@ fn is_windows_admin_share(share: &str) -> bool {
         || base.eq_ignore_ascii_case("print$")
 }
 
+/// Returns `true` when `candidate` equals or lies beneath any path in `roots`
+/// using Windows case-insensitive, slash-normalized path boundary matching.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_under_any_win_path(candidate: &Path, roots: &[PathBuf]) -> bool {
+    let c = candidate
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let c_trim = c.trim_end_matches('\\');
+    roots.iter().any(|r| {
+        let rs = r.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let r_trim = rs.trim_end_matches('\\');
+        !r_trim.is_empty()
+            && (c_trim == r_trim
+                || (c_trim.len() > r_trim.len()
+                    && c_trim.starts_with(r_trim)
+                    && c_trim.as_bytes()[r_trim.len()] == b'\\'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +209,26 @@ mod tests {
                 "should not falsely reject '{ok}'"
             );
         }
+    }
+
+    #[test]
+    fn windows_denied_sacl_filter_skips_unrelated_sibling_repos() {
+        let roots = vec![PathBuf::from(r"D:\Coding Projects\Legatus")];
+        assert!(is_under_any_win_path(
+            Path::new(r"d:/coding projects/legatus/.git"),
+            &roots
+        ));
+        assert!(is_under_any_win_path(
+            Path::new(r"D:\Coding Projects\Legatus"),
+            &roots
+        ));
+        assert!(!is_under_any_win_path(
+            Path::new(r"D:\Coding Projects\Legatus-other\.git"),
+            &roots
+        ));
+        assert!(!is_under_any_win_path(
+            Path::new(r"D:\Coding Projects\Adsertio\.git"),
+            &roots
+        ));
     }
 }

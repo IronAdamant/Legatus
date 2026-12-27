@@ -345,6 +345,13 @@ pub(super) fn set_integrity_label(path: &Path, sddl: &str) -> Result<(), String>
         );
         LocalFree(sd);
         if status != 0 {
+            if status == 5 {
+                return Err(format!(
+                    "SetNamedSecurityInfoW('{}') status=5 (Access Denied: Windows Low-IL labeling requires Full Control / WRITE_OWNER; secondary drives like D:\\ default to Modify-only — grant Full Control once with: icacls \"{}\" /grant \"%USERNAME%:(OI)(CI)F\" /T /C)",
+                    path.display(),
+                    path.display()
+                ));
+            }
             return Err(format!(
                 "SetNamedSecurityInfoW('{}') status={status}",
                 path.display()

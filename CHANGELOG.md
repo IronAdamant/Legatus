@@ -2,6 +2,12 @@
 
 All notable changes to **Legatus** (Stratified 3-Tier Cross-Model Headless Dispatcher & OS-Native Kernel Write-Fence / Lethal-Trifecta Sandbox Runner — Backend `#19`, Lead-Only) are documented in this file.
 
+## [0.3.2] - 2026-12-28
+
+### Fixed & Hardened
+- **Windows SACL Scoping & Secondary-Drive Hint (`crates/legatus-sandbox-sys/src/{policy_win,windows,windows_abi}.rs`):** Scoped Windows Medium-IL `SetNamedSecurityInfoW` protection and `Drop` `EmptyAcl` restoration strictly to `denied_write_paths` located beneath `writable_paths` (skipping unrelated sibling repositories discovered under `cwd`, which are already Medium-IL by default on Windows), with cross-OS unit test `windows_denied_sacl_filter_skips_unrelated_sibling_repos`, and added an actionable `status=5` secondary-drive (`D:\`) `icacls` Full Control remediation hint in `windows_abi.rs`. Zero behavioral change to macOS Seatbelt or Linux Landlock.
+- **macOS Hardening & Velum `0.3.7` Sync (`4fa25f6`, `9c8602c`, `08ac7ea`):** Cross-OS `legatus wrap --preset <agy|claude|mem-harness>`, macOS Seatbelt PTY device & default-deny socket / IPC-pivot / secret read-deny hardening, `LedgerLock` serialized `.reap`, `SigtermGuard`, and embedded `Velum v0.3.7` core subset.
+
 ## [0.3.1] - 2026-12-27
 
 ### Added

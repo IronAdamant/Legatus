@@ -17,6 +17,7 @@ use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
+use crate::policy_win::is_under_any_win_path;
 use crate::windows_abi::{
     build_utf16_env_block, clear_integrity_label, make_pipe, open_nul_read, set_integrity_label,
     wide_nul, AssignProcessToJobObject, Bool, ConvertStringSidToSidW, CreateJobObjectW,
@@ -191,6 +192,12 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
     let low_tok = create_low_il_token().map_err(SandboxSysError::SpawnFailed)?;
     let job = create_kill_job().map_err(SandboxSysError::SpawnFailed)?;
 
+    let canonical_ephemeral: Vec<PathBuf> = spec
+        .ephemeral_writable_paths
+        .iter()
+        .map(|e| strip_win_verbatim(&fs::canonicalize(e).unwrap_or_else(|_| e.clone())))
+        .collect();
+    let mut canonical_writable: Vec<PathBuf> = Vec::new();
     let mut restore_medium: Vec<PathBuf> = Vec::new();
     for raw in &spec.writable_paths {
         let p = strip_win_verbatim(&fs::canonicalize(raw).unwrap_or_else(|_| raw.clone()));
@@ -206,19 +213,16 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
             restore_default_labels(&restore_medium);
             return Err(SandboxSysError::SpawnFailed(e));
         }
-        let is_ephemeral = spec.ephemeral_writable_paths.iter().any(|e| {
-            let ec = strip_win_verbatim(&fs::canonicalize(e).unwrap_or_else(|_| e.clone()));
-            let ps = p.to_string_lossy().to_ascii_lowercase();
-            let es = ec.to_string_lossy().to_ascii_lowercase();
-            ps == es || ps.starts_with(&format!("{es}\\"))
-        });
-        if !is_ephemeral {
+        canonical_writable.push(p.clone());
+        if !is_under_any_win_path(&p, &canonical_ephemeral) {
             restore_medium.push(p);
         }
     }
     for denied in &spec.denied_write_paths {
         let p = strip_win_verbatim(&fs::canonicalize(denied).unwrap_or_else(|_| denied.clone()));
-        if !p.exists() {
+        // On Windows MIC, paths outside `writable_paths` are already Medium-IL by default;
+        // skip them so we never rewrite NTFS SACLs on unrelated sibling repos in `cwd`.
+        if !p.exists() || !is_under_any_win_path(&p, &canonical_writable) {
             continue;
         }
         if let Err(e) = set_medium_integrity(&p) {
@@ -228,13 +232,7 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
                 p.display()
             )));
         }
-        let is_ephemeral = spec.ephemeral_writable_paths.iter().any(|e| {
-            let ec = strip_win_verbatim(&fs::canonicalize(e).unwrap_or_else(|_| e.clone()));
-            let ps = p.to_string_lossy().to_ascii_lowercase();
-            let es = ec.to_string_lossy().to_ascii_lowercase();
-            ps == es || ps.starts_with(&format!("{es}\\"))
-        });
-        if !is_ephemeral && !restore_medium.contains(&p) {
+        if !is_under_any_win_path(&p, &canonical_ephemeral) && !restore_medium.contains(&p) {
             restore_medium.push(p);
         }
     }

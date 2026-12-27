@@ -62,6 +62,7 @@ flowchart TD
 | [versions/v0.2.10.md](versions/v0.2.10.md) | Embedded `Velum v0.3.6` core subset sync log (`2026-12-25`). |
 | [versions/v0.3.0.md](versions/v0.3.0.md) | Phase 1A zero-dependency OS-native kernel write-fence sandbox (`2026-12-27`). |
 | [versions/v0.3.1.md](versions/v0.3.1.md) | Phase 2 CLI-only interactive `legatus wrap`, foreground TTY & nested Low-IL detection (`2026-12-27`). |
+| [versions/v0.3.2.md](versions/v0.3.2.md) | Windows SACL scoping fix & post-macOS hardening / Velum `0.3.7` sync (`2026-12-28`). |
 
 ---
 

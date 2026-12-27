@@ -180,3 +180,11 @@ Chronological, append-only engineering record for **Legatus** (Idea 2.5, Backend
   - Protects `.sigillum`, `.git/hooks`, and `.git/config` unconditionally (and all of `.git` unless `--allow-git-write`), redirects `TEMP`/`TMP`/`TMPDIR` to an ephemeral writable scratch dir deleted in `Drop` after `KernelChild` cleanup, supports `--dry-run [--json]`, and propagates exact child exit codes.
 - Added `tests/wrap_sandbox.rs` (`388` exec LOC) and tightened `tests/kernel_sandbox.rs` (`499` exec LOC) to verify nested Low-IL fail-closed behavior cleanly.
 - Verified `cargo fmt --all --check`, 3-OS cross-target `clippy --workspace --locked --all-targets -- -D warnings`, `limes` (`0` undocumented `unsafe`, `0` external crates), `velum embed-check src/velum` (`0.3.6` unchanged), and full workspace tests (**101/101 PASS**).
+
+---
+
+## 2026-12-28 — Windows SACL Scoping Adaptation & Post-macOS Hardening Sync (`v0.3.2`)
+
+- Pulled macOS hardening wave (`4fa25f6`, `9c8602c`, `08ac7ea`: `policy.rs`, `policy_win.rs`, `seatbelt.rs`, `unix_signal.rs`, `ledger_lock.rs`, `wrap_deny.rs`, `wrap_env.rs`, `wrap_preset.rs`, and `Velum v0.3.7` sync) and verified all 9 updated suite repos on real Medium-IL Windows.
+- Fixed a Windows-specific SACL scoping bug caught during live `legatus wrap --preset agy,mem-harness --rw D:\Coding Projects\Legatus` testing from `D:\Coding Projects`: added zero-`unsafe` `is_under_any_win_path` in `crates/legatus-sandbox-sys/src/policy_win.rs` so `windows.rs::spawn` only applies Medium-IL `SetNamedSecurityInfoW` (and `EmptyAcl` on `Drop`) to `denied_write_paths` actually beneath `writable_paths` — never touching NTFS SACLs on unrelated sibling repos in `cwd` (which are already Medium-IL on Windows).
+- Synced `COMPLETE_PROJECT_DOCUMENTATION.md`, `CHANGELOG.md`, `wiki-local/index.md`, and `wiki-local/versions/v0.3.2.md`; verified 3-OS clippy, `limes` (`0` undocumented `unsafe`), `velum 0.3.7 embed-check`, and **129/129** Windows tests passing.
