@@ -198,3 +198,4 @@ Chronological, append-only engineering record for **Legatus** (Idea 2.5, Backend
 - Fix: grant full writable-directory Landlock rights; remount denied children read-only in a private user/mount namespace (`linux_ns.rs`); restore the original uid; then apply Landlock. Missing denied paths are placeholder-fenced (`deny_placeholder.rs`) on Linux and Windows.
 - macOS Seatbelt already allowed root creates and denied `.git` by last-match regex, including when `.git` was absent. Windows Low-IL already allowed root creates; placeholders close the non-Git `.git` create gap.
 - Added `tests/wrap_root_write.rs` and documented the Linux user-namespace requirement plus placeholder caveat.
+- Ubuntu CI failed because AppArmor blocked mounts inside unprivileged user namespaces (`Permission denied` on spawn). Linux CI now sets `kernel.apparmor_restrict_unprivileged_userns=0` before the test suite.

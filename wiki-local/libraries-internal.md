@@ -39,7 +39,7 @@
 | `crates/legatus-sandbox-sys/src/windows.rs` | `WindowsKernelChild` | `484` | Scoped | Non-admin Low-IL MIC token (`S-1-16-4096`) + nested-IL check + `CreateProcessAsUserW(CREATE_SUSPENDED)` + Job Object (`KILL_ON_JOB_CLOSE`) + interactive TTY/Ctrl+C SACL guard + RAII `EmptyAcl` restoration, plus empty placeholders for missing denied paths. |
 | `crates/legatus-sandbox-sys/src/macos.rs` | `MacOsKernelChild` | `249` | `0` | Built-in `/usr/bin/sandbox-exec` SBPL write-fence launcher with canonicalized writable/denied paths, foreground TTY inheritance for `wrap`, `process_group(0)` tree-kill for headless runs, and RAII `.sb` cleanup. |
 | `crates/legatus-sandbox-sys/src/linux.rs` | `LinuxKernelChild` | `484` | Scoped | Direct Linux Landlock LSM syscalls (`444`/`445`/`446`, ABI `v1..v3`), `/dev/tty` allowance in `wrap`, full writable-directory create/rename rights, placeholder + namespace deny wiring, `/proc` PID tree-kill, and `pre_exec` Landlock restrict. |
-| `crates/legatus-sandbox-sys/src/linux_ns.rs` | `DenyMountPlan` | `306` | Scoped | Private user/mount namespace helper that bind-mounts denied paths read-only (or unlink-busy) and remaps the child back to the original uid before Landlock. |
+| `crates/legatus-sandbox-sys/src/linux_ns.rs` | `DenyMountPlan` | `315` | Scoped | Private user/mount namespace helper that bind-mounts denied paths read-only (or unlink-busy) and remaps the child back to the original uid before Landlock. |
 | `crates/legatus-sandbox-sys/src/deny_placeholder.rs` | *(RAII placeholders)* | `84` | `0` | Creates empty `.git`/`.sigillum` (and Git metadata file) placeholders for missing denied paths beneath writable roots, then removes still-empty placeholders after exit. |
 
 ---

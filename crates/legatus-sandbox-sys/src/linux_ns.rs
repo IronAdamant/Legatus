@@ -109,7 +109,7 @@ pub(crate) unsafe fn enter_deny_mount_namespace(plan: &DenyMountPlan) -> io::Res
             return Ok(());
         }
         if unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(userns_mount_error(io::Error::last_os_error()));
         }
         write_proc_file(b"/proc/self/setgroups\0", b"deny")?;
         write_self_maps(plan.uid, plan.gid)?;
@@ -121,7 +121,7 @@ pub(crate) unsafe fn enter_deny_mount_namespace(plan: &DenyMountPlan) -> io::Res
             core::ptr::null(),
         ) != 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(userns_mount_error(io::Error::last_os_error()));
         }
         for path in &plan.write_denied {
             bind_path(path, true)?;
@@ -193,7 +193,7 @@ unsafe fn bind_path(path: &CString, read_only: bool) -> io::Result<()> {
             core::ptr::null(),
         ) != 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(userns_mount_error(io::Error::last_os_error()));
         }
         if read_only
             && mount(
@@ -204,7 +204,7 @@ unsafe fn bind_path(path: &CString, read_only: bool) -> io::Result<()> {
                 core::ptr::null(),
             ) != 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(userns_mount_error(io::Error::last_os_error()));
         }
         Ok(())
     }
@@ -311,6 +311,16 @@ fn write_u32(buf: &mut [u8], mut i: usize, mut n: u32) -> usize {
         i += 1;
     }
     i
+}
+
+fn userns_mount_error(err: io::Error) -> io::Error {
+    match err.raw_os_error() {
+        Some(1) | Some(13) => io::Error::new(
+            err.kind(),
+            "unprivileged user-namespace mount blocked; Linux deny mounts need user namespaces that can mount (on Ubuntu 23.10+ set kernel.apparmor_restrict_unprivileged_userns=0)",
+        ),
+        _ => err,
+    }
 }
 
 fn mount_cstring_if_needed(raw: &Path, writable: &[PathBuf]) -> Option<CString> {
