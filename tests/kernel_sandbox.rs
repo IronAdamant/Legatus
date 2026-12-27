@@ -220,6 +220,7 @@ fn sandbox_sys_unit_quoting_seatbelt_and_forbidden_roots() {
     for bad in [
         PathBuf::from("/"),
         PathBuf::from("/etc"),
+        PathBuf::from("/private/etc"),
         PathBuf::from(r"C:\"),
         PathBuf::from(r"C:\Windows"),
     ] {

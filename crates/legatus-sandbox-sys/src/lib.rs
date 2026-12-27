@@ -362,6 +362,10 @@ fn is_forbidden_writable_root(path: &Path) -> bool {
     if matches!(
         lo.as_str(),
         "/etc"
+            | "/private"
+            | "/private/etc"
+            | "/private/var"
+            | "/var"
             | "/usr"
             | "/bin"
             | "/sbin"
