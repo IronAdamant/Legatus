@@ -41,7 +41,7 @@
 | `crates/legatus-sandbox-sys/src/linux.rs` | `LinuxKernelChild` | `401` | Scoped | Direct Linux Landlock LSM launcher, `/dev/tty` allowance in `wrap`, namespace deny mounts when available, Landlock-only fallback otherwise, `/proc` PID tree-kill, and `pre_exec` Landlock restrict. |
 | `crates/legatus-sandbox-sys/src/linux_rules.rs` | *(Landlock rules)* | `171` | Scoped | Landlock ruleset creation and writable-path grants, including ancestor splitting around denied children for the stock-Ubuntu fallback. |
 | `crates/legatus-sandbox-sys/src/linux_ns.rs` | `DenyMountPlan` | `367` | Scoped | Private user/mount namespace helper that bind-mounts denied paths read-only (or unlink-busy), remaps the child back to the original uid, and probes whether those mounts work. |
-| `crates/legatus-sandbox-sys/src/deny_placeholder.rs` | *(RAII placeholders)* | `109` | `0` | Creates empty `.git`/`.sigillum` (and Git metadata file) placeholders for missing denied paths beneath writable roots, then removes still-empty placeholders after exit. |
+| `crates/legatus-sandbox-sys/src/deny_placeholder.rs` | *(RAII placeholders)* | `110` | `0` | Creates empty `.git`/`.sigillum` (and Git metadata file) placeholders for missing denied paths beneath writable roots, then removes still-empty placeholders after exit. |
 
 ---
 
