@@ -71,6 +71,9 @@ fn run_ready_cmd(args: &[String]) -> CliOutcome {
 
     while i < args.len() {
         let f = args[i].as_str();
+        if matches!(f, "-h" | "--help") {
+            return ok_out(help_text());
+        }
         let res = match f {
             "--project-root" => {
                 next_arg(args, &mut i, f).map(|v| project_root = Some(PathBuf::from(v)))
@@ -151,13 +154,16 @@ fn run_dispatch_cmd(args: &[String]) -> CliOutcome {
     let mut i = 0;
     while i < args.len() {
         let f = args[i].as_str();
+        if matches!(f, "-h" | "--help") {
+            return ok_out(help_text());
+        }
         let res = apply_run_flag(&mut p, args, &mut i, f);
         if let Err(e) = res {
             return usage_err(&e);
         }
         i += 1;
     }
-    if p.host.is_empty() || p.role.is_empty() || p.envelope.is_empty() {
+    if p.host.is_empty() || p.role.is_empty() || p.envelope.is_empty() || p.model.is_empty() {
         return usage_err("'run' requires --host, --role, --envelope, and --model");
     }
     let (code, val) = DispatchCoordinator::dispatch(&p);
@@ -265,6 +271,7 @@ fn apply_run_flag(
 
 fn run_envelope_cmd(args: &[String]) -> CliOutcome {
     match args.first().map(String::as_str) {
+        Some("-h" | "--help" | "help") => ok_out(help_text()),
         Some("render") => run_envelope_render(&args[1..]),
         Some("validate") => run_envelope_validate(&args[1..]),
         Some(other) => usage_err(&format!("unknown 'envelope' subcommand '{other}'")),
@@ -282,6 +289,9 @@ fn run_envelope_render(args: &[String]) -> CliOutcome {
 
     while i < args.len() {
         let f = args[i].as_str();
+        if matches!(f, "-h" | "--help") {
+            return ok_out(help_text());
+        }
         let res = match f {
             "--envelope" => next_arg(args, &mut i, f).map(|v| envelope = v),
             "--host" => next_arg(args, &mut i, f).map(|v| host = v),
@@ -329,6 +339,7 @@ fn run_envelope_validate(args: &[String]) -> CliOutcome {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => return ok_out(help_text()),
             "--file" => match next_arg(args, &mut i, "--file") {
                 Ok(v) => file = Some(PathBuf::from(v)),
                 Err(e) => return usage_err(&e),
@@ -389,6 +400,9 @@ fn run_runs_cmd(args: &[String]) -> CliOutcome {
 
     while i < args.len() {
         let f = args[i].as_str();
+        if matches!(f, "-h" | "--help") {
+            return ok_out(help_text());
+        }
         let res = match f {
             "--limit" => next_u64(args, &mut i, f).map(|v| limit = v as usize),
             "--project-root" => {

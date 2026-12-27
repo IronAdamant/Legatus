@@ -33,7 +33,23 @@ impl WorktreeGuard {
     /// Creates an isolated run scratch root under OS temp containing clean
     /// `home/{config,appdata,localappdata}` and `tmp/` directories.
     pub fn create(run_id: &str) -> Result<Self, String> {
+        if run_id.is_empty()
+            || run_id.len() > 64
+            || !run_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "invalid run_id '{run_id}' (expected 1..=64 ASCII [A-Za-z0-9_-] chars)"
+            ));
+        }
         let scratch_root = env::temp_dir().join(format!("legatus-run-{run_id}"));
+        fs::create_dir(&scratch_root).map_err(|e| {
+            format!(
+                "failed atomically creating scratch root '{}': {e}",
+                scratch_root.display()
+            )
+        })?;
         let ephemeral_home = scratch_root.join("home");
         let ephemeral_tmp = scratch_root.join("tmp");
         for dir in [
@@ -43,7 +59,10 @@ impl WorktreeGuard {
             ephemeral_home.join("localappdata"),
             ephemeral_tmp.clone(),
         ] {
-            fs::create_dir_all(&dir).map_err(|e| format!("failed creating scratch dir: {e}"))?;
+            if let Err(e) = fs::create_dir_all(&dir) {
+                let _ = fs::remove_dir_all(&scratch_root);
+                return Err(format!("failed creating scratch dir: {e}"));
+            }
         }
         Ok(Self {
             settings_path: scratch_root.join("settings.json"),
@@ -90,11 +109,12 @@ impl WorktreeGuard {
         self.temp_worktree.as_ref().map(|(_, p)| p.clone())
     }
 
-    /// Captures deterministic `git --no-optional-locks status --short --untracked-files=all --ignored`.
+    /// Captures deterministic `git --no-optional-locks status --short --untracked-files=all`
+    /// and fails closed if output is truncated.
     pub fn git_status_short(project_root: &Path) -> Result<String, String> {
         let out = GitExec::run_repo(
             project_root,
-            &["status", "--short", "--untracked-files=all", "--ignored"],
+            &["status", "--short", "--untracked-files=all"],
             Duration::from_secs(10),
             1024 * 1024,
         )?;
@@ -105,6 +125,11 @@ impl WorktreeGuard {
                 out.timed_out,
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
+        }
+        if out.truncated {
+            return Err(
+                "git status output exceeded 1 MiB cap and was truncated (failing closed)".into(),
+            );
         }
         let raw = String::from_utf8_lossy(&out.stdout);
         let filtered: Vec<&str> = raw
@@ -124,9 +149,10 @@ impl WorktreeGuard {
         Ok(filtered.join("\n"))
     }
 
-    /// Captures cryptographic digests of `.git/config` and `.git/hooks/*` plus
-    /// the raw byte prefix of `runs_file` so workers cannot tamper with git hooks,
-    /// config, or the Zero-Reuse ledger while concurrent Legatus runs remain safe.
+    /// Captures cryptographic digests of `.git` pointer file, resolved common/per-worktree
+    /// `config`, `config.worktree`, `commondir`, `gitdir`, and `hooks/*` plus the raw byte
+    /// prefix of `runs_file` so workers (including in linked worktrees) cannot tamper with
+    /// git hooks, config, or the Zero-Reuse ledger while concurrent Legatus runs remain safe.
     pub fn capture_sensitive_digests(
         project_root: &Path,
         runs_file: Option<&Path>,
@@ -149,18 +175,49 @@ impl WorktreeGuard {
                 Err(_) => "absent".to_string(),
             }
         };
-        let git_dir = project_root.join(".git");
-        let cfg_p = git_dir.join("config");
-        out.push((".git/config".to_string(), hash_file(&cfg_p)));
-        let hooks_dir = git_dir.join("hooks");
-        if let Ok(rd) = fs::read_dir(&hooks_dir) {
-            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            entries.sort();
-            for hp in entries {
-                if let Some(name) = hp.file_name().and_then(|s| s.to_str()) {
-                    out.push((format!(".git/hooks/{name}"), hash_file(&hp)));
+        let (git_dir, common_dir) = resolve_git_dirs(project_root);
+        let top_git = project_root.join(".git");
+        out.push((".git".to_string(), hash_file(&top_git)));
+        out.push((
+            ".git/config".to_string(),
+            hash_file(&common_dir.join("config")),
+        ));
+        out.push((
+            ".git/config.worktree".to_string(),
+            hash_file(&common_dir.join("config.worktree")),
+        ));
+        if git_dir != common_dir {
+            out.push((
+                ".git-dir/config".to_string(),
+                hash_file(&git_dir.join("config")),
+            ));
+            out.push((
+                ".git-dir/config.worktree".to_string(),
+                hash_file(&git_dir.join("config.worktree")),
+            ));
+            out.push((
+                ".git-dir/commondir".to_string(),
+                hash_file(&git_dir.join("commondir")),
+            ));
+            out.push((
+                ".git-dir/gitdir".to_string(),
+                hash_file(&git_dir.join("gitdir")),
+            ));
+        }
+        let mut push_hooks = |prefix: &str, hooks_dir: &Path| {
+            if let Ok(rd) = fs::read_dir(hooks_dir) {
+                let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for hp in entries {
+                    if let Some(name) = hp.file_name().and_then(|s| s.to_str()) {
+                        out.push((format!("{prefix}/{name}"), hash_file(&hp)));
+                    }
                 }
             }
+        };
+        push_hooks(".git/hooks", &common_dir.join("hooks"));
+        if git_dir != common_dir {
+            push_hooks(".git-dir/hooks", &git_dir.join("hooks"));
         }
         let runs_bytes = runs_file
             .and_then(|rf| {
@@ -365,4 +422,37 @@ impl Drop for WorktreeGuard {
         }
         let _ = fs::remove_dir_all(&self.scratch_root);
     }
+}
+
+fn resolve_git_dirs(project_root: &Path) -> (PathBuf, PathBuf) {
+    let fallback = project_root.join(".git");
+    let Ok(out) = GitExec::run_repo(
+        project_root,
+        &["rev-parse", "--git-dir", "--git-common-dir"],
+        Duration::from_secs(5),
+        8192,
+    ) else {
+        return (fallback.clone(), fallback);
+    };
+    if out.timed_out || out.exit_code != 0 {
+        return (fallback.clone(), fallback);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let resolve = |raw: Option<&str>| -> PathBuf {
+        match raw {
+            Some(s) => {
+                let p = PathBuf::from(s);
+                if p.is_absolute() {
+                    p
+                } else {
+                    project_root.join(p)
+                }
+            }
+            None => fallback.clone(),
+        }
+    };
+    let git_dir = resolve(lines.next());
+    let common_dir = resolve(lines.next());
+    (git_dir, common_dir)
 }

@@ -12,7 +12,6 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-#[cfg(windows)]
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -22,6 +21,8 @@ use std::time::{Duration, Instant};
 use legatus_sandbox_sys::{IsolationTier, KernelChild, KernelSandboxSpec};
 
 use crate::envelope::EnvelopePreset;
+use crate::path_guard::is_reparse_point;
+use crate::velum::root::strip_verbatim_prefix;
 use crate::worktree::WorktreeGuard;
 
 #[cfg(windows)]
@@ -147,26 +148,113 @@ impl ProcessWatchdog {
         }
     }
 
-    /// Populates kernel-writable paths, denied internal paths (`.git`/`.sigillum`),
-    /// ephemeral scratch roots, and `VerifyRo` cargo target env on `spec`.
+    /// Validates that no `write_set` entry traverses a symlink/reparse component or
+    /// escapes canonical `project_root`, returning canonical `project_root` on success.
+    pub fn validate_write_set_paths(
+        project_root: &Path,
+        write_set: &[String],
+    ) -> Result<PathBuf, String> {
+        let canon_root = strip_verbatim_prefix(&fs::canonicalize(project_root).map_err(|e| {
+            format!(
+                "failed canonicalizing project_root '{}': {e}",
+                project_root.display()
+            )
+        })?);
+        for rel in write_set {
+            let norm = rel.trim().replace('\\', "/");
+            let trimmed = norm.trim_end_matches('/');
+            let mut cur = project_root.to_path_buf();
+            for seg in trimmed.split('/').filter(|s| !s.is_empty() && *s != ".") {
+                if seg == ".." {
+                    return Err(format!("refusing parent traversal in write_set '{rel}'"));
+                }
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                            return Err(format!(
+                                "refusing symlink/reparse component '{}' in write_set '{rel}'",
+                                cur.display()
+                            ));
+                        }
+                        let canon_cur =
+                            strip_verbatim_prefix(&fs::canonicalize(&cur).map_err(|e| {
+                                format!("failed canonicalizing '{}': {e}", cur.display())
+                            })?);
+                        if !is_within_root(&canon_root, &canon_cur) {
+                            return Err(format!(
+                                "write_set component '{}' escapes project_root '{}'",
+                                cur.display(),
+                                canon_root.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        return Err(format!(
+                            "failed inspecting write_set component '{}': {e}",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(canon_root)
+    }
+
+    /// Populates kernel-writable paths, denied internal paths (`.git`/`.sigillum`/`.legatus`),
+    /// ephemeral scratch subdirs (keeping `scratch_root` staging files read-only), and
+    /// `VerifyRo` cargo target paths on `spec`, failing closed on symlinked `write_set`
+    /// components or empty macOS read-deny lists.
     pub fn apply_sandbox_paths(
         spec: &mut KernelSandboxSpec,
         project_root: &Path,
         preset: EnvelopePreset,
         write_set: &[String],
         guard: &WorktreeGuard,
-    ) {
-        spec.writable_paths.push(guard.scratch_root.clone());
+    ) -> Result<(), String> {
+        // Keep `guard.scratch_root` (settings.json, prompt.md, .sb) read-only to the child.
+        spec.writable_paths.push(guard.ephemeral_tmp.clone());
+        spec.writable_paths.push(guard.ephemeral_home.clone());
         spec.ephemeral_writable_paths
-            .push(guard.scratch_root.clone());
+            .push(guard.ephemeral_tmp.clone());
+        spec.ephemeral_writable_paths
+            .push(guard.ephemeral_home.clone());
         spec.denied_write_paths.push(project_root.join(".git"));
         spec.denied_write_paths.push(project_root.join(".sigillum"));
+        spec.denied_write_paths.push(project_root.join(".legatus"));
         spec.denied_read_paths = crate::wrap_preset::WrapPreset::default_denied_read_paths();
+        #[cfg(target_os = "macos")]
+        if spec.denied_read_paths.is_empty() {
+            return Err(
+                "cannot resolve user home directory for macOS Seatbelt secret read-denies".into(),
+            );
+        }
         if preset == EnvelopePreset::ReadWrite && guard.worktree_path().is_none() {
+            let canon_root = Self::validate_write_set_paths(project_root, write_set)?;
             for rel in write_set {
                 let full = project_root.join(rel);
                 if full.exists() {
                     spec.writable_paths.push(full);
+                } else if cfg!(target_os = "macos") {
+                    let dir_intent = rel.ends_with('/') || rel.ends_with('\\');
+                    let mut non_existent = vec![full.clone()];
+                    let mut anc = full.parent();
+                    while let Some(p) = anc {
+                        if p.exists() || p == project_root {
+                            break;
+                        }
+                        non_existent.push(p.to_path_buf());
+                        anc = p.parent();
+                    }
+                    for p in non_existent.into_iter().rev() {
+                        if dir_intent && p == full {
+                            spec.writable_paths.retain(|x| x != &p);
+                            spec.writable_paths.push(p);
+                        } else if !spec.writable_paths.contains(&p) {
+                            spec.writable_paths.push(p);
+                        }
+                    }
                 } else {
                     let mut anc = full.parent();
                     while let Some(p) = anc {
@@ -182,22 +270,35 @@ impl ProcessWatchdog {
                 }
             }
             let target_dir = project_root.join("target");
-            if target_dir.is_dir() {
-                spec.writable_paths.push(target_dir);
+            if let Ok(meta) = fs::symlink_metadata(&target_dir) {
+                if !meta.file_type().is_symlink() && !is_reparse_point(&meta) && meta.is_dir() {
+                    if let Ok(canon_target) =
+                        fs::canonicalize(&target_dir).map(|p| strip_verbatim_prefix(&p))
+                    {
+                        if is_within_root(&canon_root, &canon_target) {
+                            spec.writable_paths.push(target_dir);
+                        }
+                    }
+                }
             }
         }
         if let Some(wt) = guard.worktree_path() {
-            let wt_git = wt.join(".git");
-            if wt_git.exists() {
-                spec.denied_write_paths.push(wt_git);
-            }
+            spec.writable_paths.push(wt.clone());
+            spec.ephemeral_writable_paths.push(wt.clone());
+            spec.denied_write_paths.push(wt.join(".git"));
+            spec.denied_write_paths.push(wt.join(".sigillum"));
         }
         if preset == EnvelopePreset::VerifyRo {
             let ct = guard.scratch_root.join("cargo-target");
             let _ = fs::create_dir_all(&ct);
-            spec.env_pairs
-                .push(("CARGO_TARGET_DIR".into(), ct.to_string_lossy().into_owned()));
+            spec.writable_paths.push(ct.clone());
+            spec.ephemeral_writable_paths.push(ct.clone());
+            if !spec.env_pairs.iter().any(|(k, _)| k == "CARGO_TARGET_DIR") {
+                spec.env_pairs
+                    .push(("CARGO_TARGET_DIR".into(), ct.to_string_lossy().into_owned()));
+            }
         }
+        Ok(())
     }
 
     /// Drives an already-spawned [`KernelChild`] to completion or watchdog timeout,
@@ -365,6 +466,49 @@ fn is_pid_probably_alive(pid: u32) -> bool {
         .stderr(Stdio::null())
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+}
+
+fn is_within_root(canon_root: &Path, candidate: &Path) -> bool {
+    if cfg!(windows) {
+        let r = canon_root.to_string_lossy().to_ascii_lowercase();
+        let c = candidate.to_string_lossy().to_ascii_lowercase();
+        c == r || c.starts_with(&format!("{r}\\")) || c.starts_with(&format!("{r}/"))
+    } else {
+        candidate.starts_with(canon_root)
+    }
+}
+
+/// Returns `true` on Unix when `pid` is definitively not running (`kill -0` -> `ESRCH`).
+pub(crate) fn is_unix_pid_dead(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 || pid == std::process::id() {
+            return false;
+        }
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "/usr/bin/kill"
+        };
+        Command::new(kill_bin)
+            .env_clear()
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .is_ok_and(|o| {
+                !o.status.success()
+                    && String::from_utf8_lossy(&o.stderr)
+                        .to_ascii_lowercase()
+                        .contains("no such process")
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 fn run_kill_helper_bounded(mut cmd: Command, max_wait: Duration) -> bool {

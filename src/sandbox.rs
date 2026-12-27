@@ -238,6 +238,11 @@ impl SandboxedRunner {
             ("LEGATUS_TIER".into(), req.envelope.tier.to_string()),
             ("LEGATUS_ROLE".into(), req.role.clone()),
         ]);
+        if req.envelope.preset == EnvelopePreset::VerifyRo {
+            let ct = guard.scratch_root.join("cargo-target");
+            let _ = std::fs::create_dir_all(&ct);
+            env_pairs.push(("CARGO_TARGET_DIR".into(), ct.to_string_lossy().into_owned()));
+        }
 
         let check_integrity = !req.skip_git_integrity;
         let runs_file = ledger.map(|l| l.runs_file_path());
@@ -274,7 +279,12 @@ impl SandboxedRunner {
             format!("{f}\n").into_bytes()
         });
 
-        let make_spec = || {
+        if req.envelope.preset == EnvelopePreset::ReadWrite && guard.worktree_path().is_none() {
+            ProcessWatchdog::validate_write_set_paths(&req.project_root, &req.envelope.write_set)
+                .map_err(SandboxError::PolicyRefused)?;
+        }
+
+        let make_spec = || -> Result<KernelSandboxSpec, SandboxError> {
             let mut spec = KernelSandboxSpec {
                 binary: binary.clone(),
                 args: child_argv.clone(),
@@ -282,11 +292,13 @@ impl SandboxedRunner {
                 env_pairs: env_pairs.clone(),
                 writable_paths: Vec::new(),
                 denied_write_paths: Vec::new(),
+                denied_unlink_paths: Vec::new(),
                 denied_read_paths: Vec::new(),
                 ephemeral_writable_paths: Vec::new(),
                 profile_dir: guard.scratch_root.clone(),
                 stdin_piped: stdin_frame.is_some(),
                 inherit_stdio: false,
+                allow_git_write: false,
             };
             ProcessWatchdog::apply_sandbox_paths(
                 &mut spec,
@@ -294,44 +306,32 @@ impl SandboxedRunner {
                 req.envelope.preset,
                 &req.envelope.write_set,
                 &guard,
-            );
-            spec
+            )
+            .map_err(SandboxError::PolicyRefused)?;
+            Ok(spec)
         };
-        let mut outcome = match req.sandbox_mode {
-            SandboxMode::Policy => spawn_and_watch(
+        let run_policy = |frame| {
+            spawn_and_watch(
                 &binary,
                 &child_argv,
                 &workdir,
                 &env_pairs,
-                stdin_frame,
+                frame,
                 ledger,
                 req,
-            )?,
-            SandboxMode::Kernel => spawn_kernel_and_watch(&make_spec(), stdin_frame, ledger, req)?,
+            )
+        };
+        let mut outcome = match req.sandbox_mode {
+            SandboxMode::Policy => run_policy(stdin_frame)?,
+            SandboxMode::Kernel => spawn_kernel_and_watch(&make_spec()?, stdin_frame, ledger, req)?,
             SandboxMode::Auto if legatus_sandbox_sys::probe_kernel_support().supported => {
-                match spawn_kernel_and_watch(&make_spec(), stdin_frame.clone(), ledger, req) {
+                match spawn_kernel_and_watch(&make_spec()?, stdin_frame.clone(), ledger, req) {
                     Ok(o) => o,
-                    Err(SandboxError::KernelUnsupported(_)) => spawn_and_watch(
-                        &binary,
-                        &child_argv,
-                        &workdir,
-                        &env_pairs,
-                        stdin_frame,
-                        ledger,
-                        req,
-                    )?,
+                    Err(SandboxError::KernelUnsupported(_)) => run_policy(stdin_frame)?,
                     Err(e) => return Err(e),
                 }
             }
-            SandboxMode::Auto => spawn_and_watch(
-                &binary,
-                &child_argv,
-                &workdir,
-                &env_pairs,
-                stdin_frame,
-                ledger,
-                req,
-            )?,
+            SandboxMode::Auto => run_policy(stdin_frame)?,
         };
 
         outcome.worktree_clean_verified = match before_git {

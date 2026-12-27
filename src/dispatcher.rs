@@ -30,6 +30,7 @@ const SUBAGENT_BOOL_ENV_VARS: &[&str] = &[
     "CLAUDE_AGENT_ID",
     "AGY_SUBAGENT",
     "AGY_SUBAGENT_ID",
+    "ANTIGRAVITY_SUBAGENT",
     "SUBAGENT_ID",
     "SWARM_WORKER",
     "SUBAGENT_SESSION",
@@ -45,6 +46,8 @@ const SUBAGENT_ROLE_VALUES: &[&str] = &[
 /// Inspects an explicit `(key, value)` environment snapshot and returns the first
 /// active sub-agent session indicator (case-insensitive).
 pub fn detect_subagent_env_pairs(pairs: &[(String, String)]) -> Option<String> {
+    let mut agy_conv: Option<&str> = None;
+    let mut agy_root_conv: Option<&str> = None;
     for (k, v) in pairs {
         let trimmed = v.trim();
         if trimmed.is_empty() {
@@ -52,6 +55,11 @@ pub fn detect_subagent_env_pairs(pairs: &[(String, String)]) -> Option<String> {
         }
         let key_up = k.to_ascii_uppercase();
         let val_lo = trimmed.to_ascii_lowercase();
+        if key_up == "ANTIGRAVITY_CONVERSATION_ID" {
+            agy_conv = Some(trimmed);
+        } else if key_up == "ANTIGRAVITY_ROOT_CONVERSATION_ID" {
+            agy_root_conv = Some(trimmed);
+        }
         if SUBAGENT_BOOL_ENV_VARS.contains(&key_up.as_str())
             && !matches!(val_lo.as_str(), "0" | "false" | "no" | "off")
         {
@@ -71,6 +79,11 @@ pub fn detect_subagent_env_pairs(pairs: &[(String, String)]) -> Option<String> {
             && SUBAGENT_ROLE_VALUES.contains(&val_lo.as_str())
         {
             return Some(k.clone());
+        }
+    }
+    if let (Some(conv), Some(root)) = (agy_conv, agy_root_conv) {
+        if !conv.eq_ignore_ascii_case(root) {
+            return Some("ANTIGRAVITY_CONVERSATION_ID!=ANTIGRAVITY_ROOT_CONVERSATION_ID".into());
         }
     }
     None

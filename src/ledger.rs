@@ -13,15 +13,11 @@
 
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(15);
-const LOCK_STALE_AGE: Duration = Duration::from_secs(30);
-
+use crate::ledger_lock::append_jsonl_locked;
 use crate::path_guard::validate_ledger_path;
 use crate::velum::crypto::id_hex;
 use crate::velum::health::HealthState;
@@ -462,85 +458,6 @@ impl RunLedger {
     }
 }
 
-fn append_jsonl_locked(path: &Path, json_line: &str) -> Result<(), LedgerError> {
-    validate_ledger_path(path, "ledger").map_err(LedgerError::UnsafePath)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| LedgerError::Io(e.to_string()))?;
-    }
-    validate_ledger_path(path, "ledger").map_err(LedgerError::UnsafePath)?;
-    let _lock = LedgerLock::acquire(path)?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| LedgerError::Io(e.to_string()))?;
-    let mut payload = String::with_capacity(json_line.len() + 1);
-    payload.push_str(json_line);
-    payload.push('\n');
-    file.write_all(payload.as_bytes())
-        .map_err(|e| LedgerError::Io(e.to_string()))?;
-    file.flush().map_err(|e| LedgerError::Io(e.to_string()))
-}
-
-struct LedgerLock(PathBuf);
-
-impl LedgerLock {
-    fn acquire(target: &Path) -> Result<Self, LedgerError> {
-        let mut os = target.as_os_str().to_os_string();
-        os.push(".lock");
-        let lock_path = PathBuf::from(os);
-        let start = Instant::now();
-        loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "pid={}", std::process::id());
-                    return Ok(Self(lock_path));
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-                        if meta.file_type().is_symlink()
-                            || crate::path_guard::is_reparse_point(&meta)
-                        {
-                            return Err(LedgerError::Io(format!(
-                                "refusing symlink or reparse lock path '{}'",
-                                lock_path.display()
-                            )));
-                        }
-                        if let Ok(age) = meta.modified().and_then(|m| {
-                            SystemTime::now()
-                                .duration_since(m)
-                                .map_err(|_| std::io::Error::other("clock"))
-                        }) {
-                            if age >= LOCK_STALE_AGE {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
-                            }
-                        }
-                    }
-                    if start.elapsed() >= LOCK_WAIT_LIMIT {
-                        return Err(LedgerError::Io(format!(
-                            "timed out waiting for ledger lock '{}'",
-                            lock_path.display()
-                        )));
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => return Err(LedgerError::Io(e.to_string())),
-            }
-        }
-    }
-}
-
-impl Drop for LedgerLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 fn env_non_empty_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|v| !v.to_string_lossy().trim().is_empty())
@@ -548,8 +465,5 @@ fn env_non_empty_path(key: &str) -> Option<PathBuf> {
 }
 
 fn opt_str_json(opt: Option<&str>) -> JsonValue {
-    match opt {
-        Some(s) => JsonValue::Str(s.to_string()),
-        None => JsonValue::Null,
-    }
+    opt.map_or(JsonValue::Null, |s| JsonValue::Str(s.to_string()))
 }

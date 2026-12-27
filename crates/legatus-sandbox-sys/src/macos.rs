@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::policy::{canonicalize_best_effort, canonicalize_parent_preserve_leaf};
+use crate::unix_signal::{exit_status_code, wait_interactive_child};
 use crate::{
     render_seatbelt_profile, IsolationTier, KernelProbe, KernelSandboxSpec, SandboxSysError,
 };
@@ -63,16 +65,21 @@ impl MacOsKernelChild {
         match self.child.try_wait().map_err(|e| e.to_string())? {
             Some(st) => {
                 self.exited = true;
-                Ok(Some(st.code().unwrap_or(-1)))
+                Ok(Some(exit_status_code(st)))
             }
             None => Ok(None),
         }
     }
 
     pub fn wait_blocking(&mut self) -> Result<i32, String> {
+        if self.inherit_stdio {
+            let code = wait_interactive_child(&mut self.child)?;
+            self.exited = true;
+            return Ok(code);
+        }
         let st = self.child.wait().map_err(|e| e.to_string())?;
         self.exited = true;
-        Ok(st.code().unwrap_or(-1))
+        Ok(exit_status_code(st))
     }
 
     pub fn kill_tree(&mut self) {
@@ -96,48 +103,102 @@ impl Drop for MacOsKernelChild {
     }
 }
 
-/// Probes whether `/usr/bin/sandbox-exec` is available on this macOS host.
+/// Probes whether `/usr/bin/sandbox-exec` can apply a fresh Seatbelt profile
+/// on this macOS host (detecting already-nested Seatbelt sandboxes honestly).
 pub(crate) fn probe() -> KernelProbe {
-    if Path::new(SANDBOX_EXEC_BIN).is_file() {
-        KernelProbe {
+    match probe_seatbelt_apply() {
+        Ok(()) => KernelProbe {
             supported: true,
             tier: IsolationTier::KernelMacosSeatbelt,
             detail: "macOS built-in /usr/bin/sandbox-exec (Seatbelt write-fence) ready".into(),
-        }
-    } else {
-        KernelProbe {
+        },
+        Err(detail) => KernelProbe {
             supported: false,
             tier: IsolationTier::PolicyOnly,
-            detail: "/usr/bin/sandbox-exec not found".into(),
-        }
+            detail,
+        },
     }
+}
+
+fn probe_seatbelt_apply() -> Result<(), String> {
+    if !Path::new(SANDBOX_EXEC_BIN).is_file() {
+        return Err("/usr/bin/sandbox-exec not found".into());
+    }
+    let true_bin = if Path::new("/usr/bin/true").is_file() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    };
+    let out = Command::new(SANDBOX_EXEC_BIN)
+        .env_clear()
+        .args(["-p", "(version 1)(allow default)", "--", true_bin])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("/usr/bin/sandbox-exec probe failed: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if stderr.contains("sandbox_apply")
+        || stderr
+            .to_ascii_lowercase()
+            .contains("operation not permitted")
+    {
+        return Err(
+            "nested macOS Seatbelt sandbox already active (sandbox_apply denied); outer sandbox enforces host boundaries"
+                .into(),
+        );
+    }
+    Err(format!(
+        "/usr/bin/sandbox-exec probe failed (exit {:?}): {stderr}",
+        out.status.code()
+    ))
 }
 
 /// Spawns `spec` under macOS `/usr/bin/sandbox-exec` with a generated SBPL profile.
 pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<MacOsKernelChild, SandboxSysError> {
-    if !Path::new(SANDBOX_EXEC_BIN).is_file() {
-        return Err(SandboxSysError::Unsupported(
-            "/usr/bin/sandbox-exec not found".into(),
-        ));
-    }
+    probe_seatbelt_apply().map_err(SandboxSysError::Unsupported)?;
     let mut writable = Vec::with_capacity(spec.writable_paths.len());
     for p in &spec.writable_paths {
-        let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        let is_dir = fs::metadata(&canon).is_ok_and(|m| m.is_dir());
+        let raw = p.to_string_lossy();
+        let dir_intent = raw.ends_with('/') || raw.ends_with('\\');
+        let canon = canonicalize_best_effort(p);
+        let is_dir = match fs::metadata(&canon) {
+            Ok(m) => m.is_dir(),
+            Err(_) => dir_intent,
+        };
         writable.push((canon, is_dir));
     }
     let mut denied = Vec::with_capacity(spec.denied_write_paths.len());
     for p in &spec.denied_write_paths {
-        denied.push(canonicalize_best_effort(p));
+        push_denied_variants(&mut denied, p);
+    }
+    let mut denied_unlink = Vec::with_capacity(spec.denied_unlink_paths.len());
+    for p in &spec.denied_unlink_paths {
+        push_denied_variants(&mut denied_unlink, p);
     }
     let mut denied_read = Vec::with_capacity(spec.denied_read_paths.len());
     for p in &spec.denied_read_paths {
+        push_denied_variants(&mut denied_read, p);
+    }
+    let mut ephemeral_socket_dirs = Vec::with_capacity(spec.ephemeral_writable_paths.len());
+    for p in &spec.ephemeral_writable_paths {
         let canon = canonicalize_best_effort(p);
-        if !denied_read.contains(&canon) {
-            denied_read.push(canon);
+        let is_writable_dir = writable.iter().any(|(wp, is_dir)| *is_dir && wp == &canon);
+        if is_writable_dir && !ephemeral_socket_dirs.contains(&canon) {
+            ephemeral_socket_dirs.push(canon);
         }
     }
-    let profile = render_seatbelt_profile(&writable, &denied, &denied_read)?;
+    let profile = render_seatbelt_profile(
+        &writable,
+        &denied,
+        &denied_unlink,
+        &denied_read,
+        &ephemeral_socket_dirs,
+        spec.allow_git_write,
+    )?;
     let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let profile_path = spec
         .profile_dir
@@ -195,23 +256,15 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<MacOsKernelChild, Sandbo
     }
 }
 
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(path) {
-        return c;
+fn push_denied_variants(out: &mut Vec<PathBuf>, path: &Path) {
+    let link_path = canonicalize_parent_preserve_leaf(path);
+    if !out.contains(&link_path) {
+        out.push(link_path.clone());
     }
-    let mut tail = Vec::new();
-    let mut cur = path;
-    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
-        tail.push(name.to_os_string());
-        if let Ok(mut base) = fs::canonicalize(parent) {
-            for seg in tail.into_iter().rev() {
-                base.push(seg);
-            }
-            return base;
-        }
-        cur = parent;
+    let full_canon = canonicalize_best_effort(path);
+    if full_canon != link_path && !out.contains(&full_canon) {
+        out.push(full_canon);
     }
-    path.to_path_buf()
 }
 
 fn kill_unix_pgid(pid: u32) {

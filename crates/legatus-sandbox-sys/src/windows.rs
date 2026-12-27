@@ -41,16 +41,22 @@ extern "system" fn ignore_ctrl_c_in_wrapper(ctrl_type: Dword) -> Bool {
     i32::from(ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT)
 }
 
-struct CtrlHandlerGuard;
+pub(crate) struct CtrlHandlerGuard;
 
 impl CtrlHandlerGuard {
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         // SAFETY: Registers a pure signal-safe Win32 console handler matching the ABI signature.
         unsafe {
             SetConsoleCtrlHandler(Some(ignore_ctrl_c_in_wrapper), 1);
         }
         Self
     }
+}
+
+pub(crate) fn wait_interactive_child(child: &mut std::process::Child) -> Result<i32, String> {
+    let _ctrl_guard = CtrlHandlerGuard::install();
+    let st = child.wait().map_err(|e| e.to_string())?;
+    Ok(st.code().unwrap_or(1))
 }
 
 impl Drop for CtrlHandlerGuard {
@@ -212,16 +218,24 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
     }
     for denied in &spec.denied_write_paths {
         let p = strip_win_verbatim(&fs::canonicalize(denied).unwrap_or_else(|_| denied.clone()));
-        if p.exists() && set_medium_integrity(&p).is_ok() {
-            let is_ephemeral = spec.ephemeral_writable_paths.iter().any(|e| {
-                let ec = strip_win_verbatim(&fs::canonicalize(e).unwrap_or_else(|_| e.clone()));
-                let ps = p.to_string_lossy().to_ascii_lowercase();
-                let es = ec.to_string_lossy().to_ascii_lowercase();
-                ps == es || ps.starts_with(&format!("{es}\\"))
-            });
-            if !is_ephemeral && !restore_medium.contains(&p) {
-                restore_medium.push(p);
-            }
+        if !p.exists() {
+            continue;
+        }
+        if let Err(e) = set_medium_integrity(&p) {
+            restore_default_labels(&restore_medium);
+            return Err(SandboxSysError::SpawnFailed(format!(
+                "failed protecting denied path '{}' at Medium Integrity: {e}",
+                p.display()
+            )));
+        }
+        let is_ephemeral = spec.ephemeral_writable_paths.iter().any(|e| {
+            let ec = strip_win_verbatim(&fs::canonicalize(e).unwrap_or_else(|_| e.clone()));
+            let ps = p.to_string_lossy().to_ascii_lowercase();
+            let es = ec.to_string_lossy().to_ascii_lowercase();
+            ps == es || ps.starts_with(&format!("{es}\\"))
+        });
+        if !is_ephemeral && !restore_medium.contains(&p) {
+            restore_medium.push(p);
         }
     }
 

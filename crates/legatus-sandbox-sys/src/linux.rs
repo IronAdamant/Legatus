@@ -19,6 +19,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use crate::unix_signal::{exit_status_code, wait_interactive_child};
 use crate::{IsolationTier, KernelProbe, KernelSandboxSpec, SandboxSysError};
 
 type CInt = core::ffi::c_int;
@@ -134,16 +135,21 @@ impl LinuxKernelChild {
         match self.child.try_wait().map_err(|e| e.to_string())? {
             Some(st) => {
                 self.exited = true;
-                Ok(Some(st.code().unwrap_or(-1)))
+                Ok(Some(exit_status_code(st)))
             }
             None => Ok(None),
         }
     }
 
     pub fn wait_blocking(&mut self) -> Result<i32, String> {
+        if self.inherit_stdio {
+            let code = wait_interactive_child(&mut self.child)?;
+            self.exited = true;
+            return Ok(code);
+        }
         let st = self.child.wait().map_err(|e| e.to_string())?;
         self.exited = true;
-        Ok(st.code().unwrap_or(-1))
+        Ok(exit_status_code(st))
     }
 
     pub fn kill_tree(&mut self) {
@@ -458,7 +464,7 @@ fn add_path_respecting_denies(
         let mask = if is_dir { dir_mask } else { file_mask };
         return add_path_rule(ruleset_fd, path, mask);
     }
-    if depth >= 4 {
+    if depth >= 8 {
         return Ok(());
     }
     if let Ok(entries) = fs::read_dir(path) {

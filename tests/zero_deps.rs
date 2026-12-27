@@ -71,9 +71,12 @@ fn forbid_unsafe_code_enforced_across_legatus_core_and_tcb_is_isolated() {
         .expect("read legatus-sandbox-sys/src/lib.rs");
     assert!(sys_lib.contains("#![deny(unsafe_op_in_unsafe_fn)]"));
 
-    // Verify macOS Seatbelt backend and crate root stay 100% safe (zero `unsafe` code).
+    // Verify macOS Seatbelt backend, policy engine, SBPL renderer, and crate root stay 100% safe (zero `unsafe` code).
     for safe_rel in [
         "crates/legatus-sandbox-sys/src/macos.rs",
+        "crates/legatus-sandbox-sys/src/policy.rs",
+        "crates/legatus-sandbox-sys/src/policy_win.rs",
+        "crates/legatus-sandbox-sys/src/seatbelt.rs",
         "crates/legatus-sandbox-sys/src/lib.rs",
     ] {
         let safe_src = fs::read_to_string(manifest_dir.join(safe_rel))

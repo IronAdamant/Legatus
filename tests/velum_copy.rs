@@ -1,5 +1,5 @@
-//! Verifies verbatim cryptographic parity of the embedded `Velum v0.3.6` subset
-//! in `src/velum/` against `Velum/conformance/core-stamps.txt` (0.3.6).
+//! Verifies verbatim cryptographic parity of the embedded `Velum v0.3.7` subset
+//! in `src/velum/` against `Velum/conformance/core-stamps.txt` (0.3.7).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -7,8 +7,8 @@ use std::path::Path;
 
 use legatus::velum::crypto::sha256_hex;
 
-/// Pinned `Velum v0.3.6` per-file SHA-256 digests (CRLF normalized to LF).
-const VELUM_0_3_6_FILES: &[(&str, &str)] = &[
+/// Pinned `Velum v0.3.7` per-file SHA-256 digests (CRLF normalized to LF).
+const VELUM_0_3_7_FILES: &[(&str, &str)] = &[
     (
         "compact.rs",
         "f921bdfe8708f3e95f95b5a8bdba7826728ecf39a0a60de7ac1661aedf40e82e",
@@ -103,7 +103,7 @@ const VELUM_0_3_6_FILES: &[(&str, &str)] = &[
     ),
     (
         "root.rs",
-        "68f079699ed93cf8ae4d88c301e2e746e990a2aaf5822d8ab472df74dfcb7005",
+        "ebdcda4c99278045fa92a9e3bb2ef85baf5fdcb4977de1622b775f39841ce6d1",
     ),
     (
         "ssrf.rs",
@@ -142,7 +142,7 @@ fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn embedded_velum_v0_3_6_matches_pinned_hashes() {
+fn embedded_velum_v0_3_7_matches_pinned_hashes() {
     let velum_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/velum");
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(&velum_dir).expect("read src/velum") {
@@ -156,7 +156,7 @@ fn embedded_velum_v0_3_6_matches_pinned_hashes() {
         }
     }
 
-    let mut expected: BTreeSet<String> = VELUM_0_3_6_FILES
+    let mut expected: BTreeSet<String> = VELUM_0_3_7_FILES
         .iter()
         .map(|(f, _)| (*f).to_string())
         .collect();
@@ -167,13 +167,13 @@ fn embedded_velum_v0_3_6_matches_pinned_hashes() {
     );
 
     let mod_src = fs::read_to_string(velum_dir.join("mod.rs")).expect("read src/velum/mod.rs");
-    for (file, expected_hash) in VELUM_0_3_6_FILES {
+    for (file, expected_hash) in VELUM_0_3_7_FILES {
         let raw = fs::read(velum_dir.join(file))
             .unwrap_or_else(|e| panic!("failed reading src/velum/{file}: {e}"));
         let actual = sha256_hex(&normalize_crlf(&raw));
         assert_eq!(
             actual, *expected_hash,
-            "Velum v0.3.6 hash mismatch for src/velum/{file}"
+            "Velum v0.3.7 hash mismatch for src/velum/{file}"
         );
         let stem = file.strip_suffix(".rs").unwrap();
         assert!(

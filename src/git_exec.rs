@@ -37,6 +37,7 @@ pub struct GitOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    pub truncated: bool,
 }
 
 /// Hardened OS `git` locator and scrubbed executor (pure `std`, zero `unsafe`).
@@ -148,14 +149,15 @@ impl GitExec {
             .spawn()
             .map_err(|e| format!("failed spawning trusted git '{}': {e}", git.display()))?;
         let pid = child.id();
+        let read_cap = max_output.saturating_add(1);
         let stdout_cap = child
             .stdout
             .take()
-            .map(|p| ProcessWatchdog::spawn_reader(p, max_output));
+            .map(|p| ProcessWatchdog::spawn_reader(p, read_cap));
         let stderr_cap = child
             .stderr
             .take()
-            .map(|p| ProcessWatchdog::spawn_reader(p, max_output));
+            .map(|p| ProcessWatchdog::spawn_reader(p, read_cap));
 
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -180,11 +182,18 @@ impl GitExec {
         } else {
             deadline
         };
-        let (stdout, out_eof) = ProcessWatchdog::finish_pipe(stdout_cap, drain_until);
-        let (stderr, err_eof) = ProcessWatchdog::finish_pipe(stderr_cap, drain_until);
+        let (mut stdout, out_eof) = ProcessWatchdog::finish_pipe(stdout_cap, drain_until);
+        let (mut stderr, err_eof) = ProcessWatchdog::finish_pipe(stderr_cap, drain_until);
         if !out_eof || !err_eof {
             timed_out = true;
             ProcessWatchdog::kill_process_tree(pid, None);
+        }
+        let truncated = stdout.len() > max_output || stderr.len() > max_output;
+        if stdout.len() > max_output {
+            stdout.truncate(max_output);
+        }
+        if stderr.len() > max_output {
+            stderr.truncate(max_output);
         }
 
         let exit_code = if timed_out {
@@ -197,6 +206,7 @@ impl GitExec {
             stdout,
             stderr,
             timed_out,
+            truncated,
         })
     }
 

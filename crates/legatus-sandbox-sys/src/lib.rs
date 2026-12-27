@@ -15,17 +15,25 @@
 
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod policy;
+mod policy_win;
+mod seatbelt;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod unix_signal;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 mod windows_abi;
+
+pub use policy::{is_forbidden_writable_root, validate_spec};
+pub use seatbelt::render_seatbelt_profile;
 
 /// Requested isolation mode for worker execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -108,6 +116,10 @@ pub struct KernelSandboxSpec {
     /// Existing paths (such as `.git` or `.sigillum`) explicitly write-denied
     /// even if located beneath a writable directory.
     pub denied_write_paths: Vec<PathBuf>,
+    /// Pre-existing paths (such as `.git`, `.git/modules/**`, `.git/worktrees/*`)
+    /// explicitly unlink/rename-denied on macOS Seatbelt via `(deny file-write-unlink (literal "..."))`
+    /// so `--allow-git-write` cannot rename `.git` away while still allowing scratch worktrees.
+    pub denied_unlink_paths: Vec<PathBuf>,
     /// High-value credential paths (such as `~/.ssh`, `~/.aws`, `~/.gnupg`,
     /// `~/Library/Keychains`) explicitly read-denied where supported (macOS Seatbelt).
     pub denied_read_paths: Vec<PathBuf>,
@@ -122,6 +134,10 @@ pub struct KernelSandboxSpec {
     /// When `true`, inherit the parent's interactive console/TTY `stdin`/`stdout`/`stderr`
     /// directly without piping or backgrounding the process group (`legatus wrap`).
     pub inherit_stdio: bool,
+    /// When `true`, allow non-hook/non-config writes inside `.git` (`--allow-git-write`),
+    /// while still unconditionally denying `.sigillum`, `.git/hooks`, `.git/config*`,
+    /// `.git/modules/*/hooks|config*`, and `.git/worktrees/*/hooks|config*`.
+    pub allow_git_write: bool,
 }
 
 /// Failure returned when validating or spawning a kernel-sandboxed child process.
@@ -288,6 +304,73 @@ pub fn probe_kernel_support() -> KernelProbe {
     }
 }
 
+/// RAII guard installing a `SIGTERM` trap before scratch allocation so `Drop` cleanups
+/// always execute. Caught handlers reset to `SIG_DFL` automatically in children on `exec`.
+pub struct SigtermGuard {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _inner: unix_signal::UnixSigtermGuard,
+}
+
+impl SigtermGuard {
+    /// Installs the `SIGTERM` trap guard (no-op on non-Unix platforms).
+    pub fn install() -> Self {
+        Self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _inner: unix_signal::UnixSigtermGuard::install(),
+        }
+    }
+}
+
+/// RAII guard ignoring `SIGINT` / Ctrl-C while waiting on an interactive child process.
+pub struct SigintIgnoreGuard {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _inner: unix_signal::UnixSigintIgnoreGuard,
+    #[cfg(windows)]
+    _inner: windows::CtrlHandlerGuard,
+}
+
+impl SigintIgnoreGuard {
+    /// Installs the `SIGINT` / Ctrl-C ignore guard (install AFTER spawning the child).
+    pub fn install() -> Self {
+        Self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _inner: unix_signal::UnixSigintIgnoreGuard::install(),
+            #[cfg(windows)]
+            _inner: windows::CtrlHandlerGuard::install(),
+        }
+    }
+}
+
+/// Returns `true` when `SIGTERM` was received while [`SigtermGuard`] was active.
+pub fn sigterm_received() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        unix_signal::sigterm_received()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Waits on an interactive `std::process::Child` with `SIGINT` ignored and graceful
+/// `SIGTERM` -> 600 ms poll -> `SIGKILL` escalation on Unix.
+pub fn wait_interactive_child(child: &mut std::process::Child) -> Result<i32, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        unix_signal::wait_interactive_child(child)
+    }
+    #[cfg(windows)]
+    {
+        windows::wait_interactive_child(child)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let st = child.wait().map_err(|e| e.to_string())?;
+        Ok(st.code().unwrap_or(1))
+    }
+}
+
 /// Spawns `spec.binary` inside the host OS's native kernel write-fence sandbox.
 pub fn spawn(spec: &KernelSandboxSpec) -> Result<KernelChild, SandboxSysError> {
     validate_spec(spec)?;
@@ -313,109 +396,37 @@ pub fn spawn(spec: &KernelSandboxSpec) -> Result<KernelChild, SandboxSysError> {
     }
 }
 
-/// Validates that no writable path targets `$HOME`, a filesystem root, or contains NUL bytes.
-pub fn validate_spec(spec: &KernelSandboxSpec) -> Result<(), SandboxSysError> {
-    let bin_s = spec.binary.to_string_lossy();
-    if bin_s.trim().is_empty() || bin_s.contains('\0') {
-        return Err(SandboxSysError::InvalidSpec(
-            "binary path is empty or contains NUL".into(),
-        ));
-    }
-    if !spec.cwd.is_dir() {
-        return Err(SandboxSysError::InvalidSpec(format!(
-            "cwd does not exist or is not a directory: '{}'",
-            spec.cwd.display()
-        )));
-    }
-    for p in &spec.writable_paths {
-        let raw = p.to_string_lossy();
-        if raw.trim().is_empty() || raw.contains('\0') {
-            return Err(SandboxSysError::InvalidSpec(
-                "writable path is empty or contains NUL".into(),
-            ));
-        }
-        let canon = fs::canonicalize(p)
-            .map(|c| strip_win_verbatim(&c))
-            .unwrap_or_else(|_| strip_win_verbatim(p));
-        if is_forbidden_writable_root(&canon) {
-            return Err(SandboxSysError::InvalidSpec(format!(
-                "refusing broad/system root as kernel-writable path: '{}'",
-                canon.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Strips Windows `\\?\` verbatim prefixes so paths stay compatible with OS APIs.
+/// Strips Windows `\\?\`, `\\.\`, and `\\?\UNC\` verbatim/device prefixes so paths
+/// stay compatible with OS APIs and canonical root checks.
 pub(crate) fn strip_win_verbatim(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     let b = s.as_bytes();
-    if b.len() >= 6
-        && (&b[..4] == br"\\?\" || &b[..4] == b"//?/")
+    let has_dev_pfx = b.len() >= 4
+        && matches!(b[0], b'\\' | b'/')
+        && matches!(b[1], b'\\' | b'/')
+        && matches!(b[2], b'?' | b'.')
+        && matches!(b[3], b'\\' | b'/');
+    if has_dev_pfx
+        && b.len() >= 6
         && b[4].is_ascii_alphabetic()
         && b[5] == b':'
         && (b.len() == 6 || matches!(b[6], b'\\' | b'/'))
     {
         if b.len() == 6 {
-            PathBuf::from(format!("{}\\", &s[4..6]))
-        } else {
-            PathBuf::from(&s[4..])
+            return PathBuf::from(format!("{}\\", &s[4..6]));
         }
-    } else {
-        path.to_path_buf()
+        return PathBuf::from(&s[4..]);
     }
-}
-
-fn is_forbidden_writable_root(path: &Path) -> bool {
-    let norm = path.to_string_lossy().replace('\\', "/");
-    let trim = norm.trim_end_matches('/');
-    if trim.is_empty() || trim == "/" {
-        return true;
+    if has_dev_pfx
+        && b.len() >= 8
+        && s.is_char_boundary(7)
+        && s[4..7].eq_ignore_ascii_case("UNC")
+        && matches!(b[7], b'\\' | b'/')
+    {
+        let sep = if b[0] == b'/' { "//" } else { r"\\" };
+        return PathBuf::from(format!("{sep}{}", &s[8..]));
     }
-    let b = trim.as_bytes();
-    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        return true;
-    }
-    let lo = trim.to_ascii_lowercase();
-    if matches!(
-        lo.as_str(),
-        "/etc"
-            | "/private"
-            | "/private/etc"
-            | "/private/var"
-            | "/var"
-            | "/usr"
-            | "/bin"
-            | "/sbin"
-            | "/lib"
-            | "/lib64"
-            | "/system"
-            | "/library"
-            | "/applications"
-            | "/users"
-            | "/home"
-            | "/root"
-            | "/var/root"
-            | "/private/var/root"
-            | "c:/windows"
-            | "c:/windows/system32"
-    ) {
-        return true;
-    }
-    for key in ["USERPROFILE", "HOME"] {
-        if let Some(h) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-            let hc = fs::canonicalize(&h)
-                .map(|c| strip_win_verbatim(&c))
-                .unwrap_or_else(|_| strip_win_verbatim(Path::new(&h)));
-            let hn = hc.to_string_lossy().replace('\\', "/");
-            let ht = hn.trim_end_matches('/');
-            if (cfg!(windows) && trim.eq_ignore_ascii_case(ht)) || trim == ht {
-                return true;
-            }
-        }
-    }
-    false
+    path.to_path_buf()
 }
 
 /// Quotes a single argument according to Windows CRT `CommandLineToArgvW` rules.
@@ -454,48 +465,77 @@ pub fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
-/// Builds a macOS Seatbelt SBPL write-fence + secret read-deny + IPC-pivot deny profile
-/// (exposed for cross-OS unit testing).
-pub fn render_seatbelt_profile(
-    writable_paths: &[(PathBuf, bool)],
-    denied_write_paths: &[PathBuf],
-    denied_read_paths: &[PathBuf],
-) -> Result<String, SandboxSysError> {
-    let mut out = String::from(
-        "(version 1)\n(allow default)\n(deny appleevent-send)\n(deny lsopen)\n(deny file-write*)\n(allow file-write*\n  (literal \"/dev/null\")\n  (literal \"/dev/tty\")\n  (literal \"/dev/dtracehelper\")\n  (literal \"/dev/ptmx\")\n  (regex #\"^/dev/ttys[0-9]+$\")\n",
-    );
-    for (path, is_dir) in writable_paths {
-        let escaped = escape_sbpl_path(path)?;
-        let kind = if *is_dir { "subpath" } else { "literal" };
-        out.push_str(&format!("  ({kind} \"{escaped}\")\n"));
-    }
-    out.push_str(")\n");
-    if !denied_write_paths.is_empty() {
-        out.push_str("(deny file-write*\n");
-        for path in denied_write_paths {
-            let escaped = escape_sbpl_path(path)?;
-            out.push_str(&format!("  (subpath \"{escaped}\")\n"));
-        }
-        out.push_str(")\n");
-    }
-    if !denied_read_paths.is_empty() {
-        out.push_str("(deny file-read*\n");
-        for path in denied_read_paths {
-            let escaped = escape_sbpl_path(path)?;
-            out.push_str(&format!("  (subpath \"{escaped}\")\n"));
-        }
-        out.push_str(")\n");
-    }
-    Ok(out)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn escape_sbpl_path(path: &Path) -> Result<String, SandboxSysError> {
-    let raw = path.to_string_lossy();
-    if raw.contains(['\0', '\n', '\r']) {
-        return Err(SandboxSysError::InvalidSpec(format!(
-            "control char forbidden in SBPL path '{}'",
-            path.display()
-        )));
+    #[test]
+    fn strip_win_verbatim_handles_verbatim_device_and_unc_prefixes() {
+        assert_eq!(
+            strip_win_verbatim(Path::new(r"\\?\C:\Windows")),
+            PathBuf::from(r"C:\Windows")
+        );
+        assert_eq!(
+            strip_win_verbatim(Path::new(r"\\.\C:\Windows")),
+            PathBuf::from(r"C:\Windows")
+        );
+        assert_eq!(
+            strip_win_verbatim(Path::new(r"\\?\C:")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            strip_win_verbatim(Path::new(r"\\.\C:")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            strip_win_verbatim(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_win_verbatim(Path::new("//?/unc/server/share")),
+            PathBuf::from("//server/share")
+        );
     }
-    Ok(raw.replace('\\', "\\\\").replace('"', "\\\""))
+
+    #[test]
+    fn validate_spec_rejects_windows_nt_device_volume_and_admin_shares() {
+        let cwd = std::env::temp_dir();
+        for bad in [
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+            r"\\.\PhysicalDrive0",
+            r"\\.\PIPE\docker_engine",
+            r"\\127.0.0.1\c$",
+            r"\\localhost\c$",
+            r"\\?\UNC\127.0.0.1\c$",
+            r"\\?\UNC\localhost\admin$",
+            r"//?/GLOBALROOT/Device/HarddiskVolume1",
+            r"//./PhysicalDrive0",
+            r"//?/UNC/localhost/admin$",
+        ] {
+            assert!(
+                is_forbidden_writable_root(Path::new(bad)),
+                "is_forbidden_writable_root must reject '{bad}'"
+            );
+            let spec = KernelSandboxSpec {
+                binary: PathBuf::from("echo"),
+                args: vec![],
+                cwd: cwd.clone(),
+                env_pairs: vec![],
+                writable_paths: vec![PathBuf::from(bad)],
+                denied_write_paths: vec![],
+                denied_unlink_paths: vec![],
+                denied_read_paths: vec![],
+                ephemeral_writable_paths: vec![],
+                profile_dir: cwd.clone(),
+                stdin_piped: false,
+                inherit_stdio: false,
+                allow_git_write: false,
+            };
+            assert!(
+                validate_spec(&spec).is_err(),
+                "validate_spec must directly reject '{bad}'"
+            );
+        }
+    }
 }
