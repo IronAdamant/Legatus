@@ -29,6 +29,7 @@ pub(crate) struct MacOsKernelChild {
     pid: u32,
     child: Child,
     profile_path: PathBuf,
+    inherit_stdio: bool,
     exited: bool,
 }
 
@@ -68,8 +69,16 @@ impl MacOsKernelChild {
         }
     }
 
+    pub fn wait_blocking(&mut self) -> Result<i32, String> {
+        let st = self.child.wait().map_err(|e| e.to_string())?;
+        self.exited = true;
+        Ok(st.code().unwrap_or(-1))
+    }
+
     pub fn kill_tree(&mut self) {
-        kill_unix_pgid(self.pid);
+        if !self.inherit_stdio {
+            kill_unix_pgid(self.pid);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.exited = true;
@@ -80,7 +89,7 @@ impl Drop for MacOsKernelChild {
     fn drop(&mut self) {
         if !self.exited {
             self.kill_tree();
-        } else {
+        } else if !self.inherit_stdio {
             kill_unix_pgid(self.pid);
         }
         let _ = fs::remove_file(&self.profile_path);
@@ -144,14 +153,20 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<MacOsKernelChild, Sandbo
     for (k, v) in &spec.env_pairs {
         cmd.env(k, v);
     }
-    cmd.process_group(0)
-        .stdin(if spec.stdin_piped {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    if spec.inherit_stdio {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    } else {
+        cmd.process_group(0)
+            .stdin(if spec.stdin_piped {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
 
     match cmd.spawn() {
         Ok(child) => {
@@ -160,6 +175,7 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<MacOsKernelChild, Sandbo
                 pid,
                 child,
                 profile_path,
+                inherit_stdio: spec.inherit_stdio,
                 exited: false,
             })
         }

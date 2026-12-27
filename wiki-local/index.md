@@ -15,6 +15,8 @@ flowchart TD
     cli --> ready["Ready Probe (src/ready.rs)"]
     mcp --> ready
     cli --> dispatch["Dispatch Coordinator (src/dispatcher.rs)"]
+    cli -->|"CLI-only legatus wrap"| wrap["Interactive Wrapper (src/wrap.rs)"]
+    wrap --> ksys
     mcp --> dispatch
     dispatch --> router["Stratified 3-Tier Router (src/routing.rs)"]
     probe["SSRF + HTTP Loopback Probe (src/local_probe.rs)"] --> router
@@ -59,6 +61,7 @@ flowchart TD
 | [versions/v0.2.9.md](versions/v0.2.9.md) | Embedded `Velum v0.3.5` core subset sync + `C2-E2E-1` log (`2026-12-25`). |
 | [versions/v0.2.10.md](versions/v0.2.10.md) | Embedded `Velum v0.3.6` core subset sync log (`2026-12-25`). |
 | [versions/v0.3.0.md](versions/v0.3.0.md) | Phase 1A zero-dependency OS-native kernel write-fence sandbox (`2026-12-27`). |
+| [versions/v0.3.1.md](versions/v0.3.1.md) | Phase 2 CLI-only interactive `legatus wrap`, foreground TTY & nested Low-IL detection (`2026-12-27`). |
 
 ---
 

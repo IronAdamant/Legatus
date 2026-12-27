@@ -285,6 +285,7 @@ impl SandboxedRunner {
                 ephemeral_writable_paths: Vec::new(),
                 profile_dir: guard.scratch_root.clone(),
                 stdin_piped: stdin_frame.is_some(),
+                inherit_stdio: false,
             };
             ProcessWatchdog::apply_sandbox_paths(
                 &mut spec,

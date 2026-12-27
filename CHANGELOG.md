@@ -2,6 +2,17 @@
 
 All notable changes to **Legatus** (Stratified 3-Tier Cross-Model Headless Dispatcher & OS-Native Kernel Write-Fence / Lethal-Trifecta Sandbox Runner — Backend `#19`, Lead-Only) are documented in this file.
 
+## [0.3.1] - 2026-12-27
+
+### Added
+- **CLI-Only Interactive Kernel Write-Fence Wrapper (`src/wrap.rs`, `legatus wrap`, Phase 2):** Wraps interactive primary agent sessions (`legatus wrap --rw <dir>... [--allow-git-write] [--dry-run] -- <CMD>`) inside the native OS kernel write-fence with inherited TTY and host environment:
+  - Physically omitted from `legatus-mcp`; refuses sub-agent sessions, `--sandbox policy`, banned bypass flags, `$HOME`/filesystem/OS system roots (including macOS `/private/etc` and `/private/var`), Windows DOS devices/ADS, and direct `.git`/`.sigillum` targets.
+  - Unconditionally protects `.sigillum`, `.git/hooks`, and `.git/config` even with `--allow-git-write` (protects all of `.git` by default), redirects `TEMP`/`TMP`/`TMPDIR` to an ephemeral writable scratch dir deleted on `Drop`, sets `LEGATUS_WRAPPED=1` + `LEGATUS_ISOLATION_TIER`, and propagates exact child exit codes.
+- **Interactive TTY & Nested Low-IL Support (`crates/legatus-sandbox-sys/`):**
+  - Added `inherit_stdio` + `wait_blocking()` across Windows (inherited console TTY + temporary `SetConsoleCtrlHandler` ensuring `Drop` restores Medium-IL SACLs on Ctrl+C), macOS (foreground TTY preserving `stdin`/`stdout`/`stderr`, zero `unsafe`), and Linux (foreground TTY + `/dev/tty` Landlock write access + only splitting ancestors around existing denied paths).
+  - Added Windows `GetTokenInformation(TokenIntegrityLevel)` check so running inside an already-Low-IL outer sandbox reports honestly (`UNSUPPORTED_ENV` / fails closed on `--sandbox kernel`) instead of claiming a nested boundary.
+- **Phase 2 Integration Tests (`tests/wrap_sandbox.rs`):** Proves MCP omission, sub-agent/root/device/banned-flag refusals, `--dry-run --json` plans, live kernel write-blocking (`.git` default vs `--allow-git-write` preserving `.git/hooks` + `.git/config` + `.sigillum`), and exit-code passthrough (**101/101** total tests).
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

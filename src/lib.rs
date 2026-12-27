@@ -24,3 +24,4 @@ pub mod sandbox_proc;
 pub mod stream;
 pub mod velum;
 pub mod worktree;
+pub mod wrap;

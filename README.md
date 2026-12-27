@@ -73,6 +73,14 @@ Legatus **never** downloads or installs AI runtimes on its own—it reports hone
   ```sh
   legatus run --host agy --role forager --envelope readonly --sandbox kernel --model <explicit-model-id> --prompt-file notes/review.md --json
   ```
+- **Wrap an interactive AI session in an OS write fence** (lets you run `agy` or `claude` interactively in your terminal while the OS blocks writes anywhere outside the folders you explicitly allow; keeps `.git` and `.sigillum` protected by default, or add `--allow-git-write` to permit commits while still blocking `.git/hooks`, `.git/config`, and `.sigillum`):
+  ```sh
+  legatus wrap --rw "D:\Coding Projects\MyApp" --rw "%USERPROFILE%\.gemini\antigravity-cli" -- agy
+  ```
+- **Preview a wrapped sandbox plan without launching anything:**
+  ```sh
+  legatus wrap --rw . --dry-run --json -- agy
+  ```
 - **See recent helper runs** (including which isolation tier ran, with secrets automatically scrubbed from logs):
   ```sh
   legatus runs --limit 20 --json

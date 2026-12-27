@@ -50,10 +50,11 @@ impl CliRunner {
         match args[0].as_str() {
             "ready" => run_ready_cmd(&args[1..]),
             "run" => run_dispatch_cmd(&args[1..]),
+            "wrap" => crate::wrap::InteractiveWrapper::run_cli(&args[1..]),
             "envelope" => run_envelope_cmd(&args[1..]),
             "runs" => run_runs_cmd(&args[1..]),
             other => usage_err(&format!(
-                "unknown subcommand '{other}' (expected ready|run|envelope|runs)"
+                "unknown subcommand '{other}' (expected ready|run|wrap|envelope|runs)"
             )),
         }
     }
@@ -494,6 +495,7 @@ fn help_text() -> String {
 USAGE:\n\
   legatus ready [--project-root <dir>] [--allow-home-root] [--local-url <url>] [--wait-ms <ms>] [--verbose] [--json]\n\
   legatus run --host <agy|claude|local> --role <role> --envelope <preset> --model <explicit-id> --prompt-file <path> [--sandbox <auto|kernel|policy>] [OPTIONS]\n\
+  legatus wrap [--rw <dir>...] [--cwd <dir>] [--allow-git-write] [--sandbox <kernel|auto>] [--dry-run] [--json] -- <CMD> [ARGS...]\n\
   legatus envelope render --envelope <web-ro|readonly|verify-ro|readwrite> --host <agy|claude|local> [--write-set <paths>] [--json]\n\
   legatus envelope validate --file <path> [--json]\n\
   legatus runs [--limit <n>] [--project-root <dir>] [--allow-home-root] [--verbose] [--json]\n"

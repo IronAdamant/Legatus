@@ -100,6 +100,7 @@ impl Drop for RawFdGuard {
 pub(crate) struct LinuxKernelChild {
     pid: u32,
     child: Child,
+    inherit_stdio: bool,
     exited: bool,
 }
 
@@ -139,8 +140,16 @@ impl LinuxKernelChild {
         }
     }
 
+    pub fn wait_blocking(&mut self) -> Result<i32, String> {
+        let st = self.child.wait().map_err(|e| e.to_string())?;
+        self.exited = true;
+        Ok(st.code().unwrap_or(-1))
+    }
+
     pub fn kill_tree(&mut self) {
-        kill_unix_pgid(self.pid);
+        if !self.inherit_stdio {
+            kill_unix_pgid(self.pid);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.exited = true;
@@ -151,7 +160,7 @@ impl Drop for LinuxKernelChild {
     fn drop(&mut self) {
         if !self.exited {
             self.kill_tree();
-        } else {
+        } else if !self.inherit_stdio {
             kill_unix_pgid(self.pid);
         }
     }
@@ -267,8 +276,11 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
         let (dir_mask, file_mask) = write_masks_for_abi(abi);
         let ruleset = create_ruleset(dir_mask)?;
 
-        // Always allow `/dev/null` writes for stdio/sink compatibility.
+        // Always allow `/dev/null` writes; allow `/dev/tty` when inheriting interactive TTY.
         let _ = add_path_rule(ruleset.0, Path::new("/dev/null"), file_mask);
+        if spec.inherit_stdio {
+            let _ = add_path_rule(ruleset.0, Path::new("/dev/tty"), file_mask);
+        }
 
         let denied: Vec<PathBuf> = spec
             .denied_write_paths
@@ -290,14 +302,20 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
         for (k, v) in &spec.env_pairs {
             cmd.env(k, v);
         }
-        cmd.process_group(0)
-            .stdin(if spec.stdin_piped {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        if spec.inherit_stdio {
+            cmd.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        } else {
+            cmd.process_group(0)
+                .stdin(if spec.stdin_piped {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
 
         // SAFETY: `pre_exec` invokes strictly async-signal-safe kernel syscalls on
         // the already-opened `ruleset_fd`, without touching heap or Rust locks.
@@ -323,6 +341,7 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<LinuxKernelChild, Sandbo
         Ok(LinuxKernelChild {
             pid,
             child,
+            inherit_stdio: spec.inherit_stdio,
             exited: false,
         })
     }
@@ -434,7 +453,7 @@ fn add_path_respecting_denies(
         return Ok(());
     }
     let is_dir = fs::metadata(path).is_ok_and(|m| m.is_dir());
-    let contains_denied = is_dir && denied.iter().any(|d| d.starts_with(path));
+    let contains_denied = is_dir && denied.iter().any(|d| d.exists() && d.starts_with(path));
     if !contains_denied {
         let mask = if is_dir { dir_mask } else { file_mask };
         return add_path_rule(ruleset_fd, path, mask);

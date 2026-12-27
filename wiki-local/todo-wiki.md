@@ -36,4 +36,9 @@
 - [x] Implement Windows non-admin Low-IL MIC + Job Object (`windows.rs`, `windows_abi.rs`), macOS zero-`unsafe` Seatbelt `/usr/bin/sandbox-exec` (`macos.rs`), and Linux direct Landlock LSM syscalls (`linux.rs`).
 - [x] Wire `--sandbox <auto|kernel|policy>`, `isolation_tier` in `runs.jsonl`, and 5th `kernel-sandbox` probe in `legatus ready` / `legatus_ready`.
 - [x] Add live OS kernel write-fence & atomic tree-kill tests (`tests/kernel_sandbox.rs`), upgrade `tests/zero_deps.rs`, and update `.github/workflows/ci.yml` for workspace-wide 3-OS CI.
-- [ ] Phase 2 (Deferred — advise user to restart AGY before starting): interactive CLI-only `legatus wrap` for primary agent sessions.
+
+## Phase 5 (2) — Interactive CLI-Only `legatus wrap` (`v0.3.1`)
+- [x] Extend `crates/legatus-sandbox-sys` with `inherit_stdio`, `wait_blocking()`, Windows Ctrl+C SACL cleanup guard, nested Low-IL detection, macOS `/private/*` root blocking & foreground TTY preservation, and Linux `/dev/tty` + existing-only denied-path splitting.
+- [x] Implement CLI-only `InteractiveWrapper` (`src/wrap.rs`, `#![forbid(unsafe_code)]`, physically omitted from `legatus-mcp`) with `--rw`/`--allow-write`, `--cwd`, `--allow-git-write`, `--sandbox kernel|auto`, `--dry-run [--json]`, ephemeral writable `TEMP`/`TMP`/`TMPDIR`, and verbatim exit-code passthrough.
+- [x] Add `tests/wrap_sandbox.rs` and update all root docs + `wiki-local/` (`v0.3.1.md`).
+- [ ] Native macOS refinement phase (on user's Mac instance) and future Arch Linux live verification.

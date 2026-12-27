@@ -114,7 +114,11 @@ pub struct KernelSandboxSpec {
     /// Directory where temporary OS sandbox profiles (e.g. macOS `.sb`) may be staged.
     pub profile_dir: PathBuf,
     /// When `true`, bind `stdin` to a writable pipe; when `false`, bind to null device.
+    /// Ignored when `inherit_stdio` is `true`.
     pub stdin_piped: bool,
+    /// When `true`, inherit the parent's interactive console/TTY `stdin`/`stdout`/`stderr`
+    /// directly without piping or backgrounding the process group (`legatus wrap`).
+    pub inherit_stdio: bool,
 }
 
 /// Failure returned when validating or spawning a kernel-sandboxed child process.
@@ -230,6 +234,18 @@ impl KernelChild {
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             Ok(Some(-1))
+        }
+    }
+
+    /// Blocks until the sandboxed child exits and returns its OS exit code.
+    pub fn wait_blocking(&mut self) -> Result<i32, String> {
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        {
+            self.inner.wait_blocking()
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            Ok(-1)
         }
     }
 

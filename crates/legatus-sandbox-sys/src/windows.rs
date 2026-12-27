@@ -13,41 +13,51 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use crate::windows_abi::{
-    AssignProcessToJobObject, Bool, CloseHandle,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, CreateFileW,
-    CreateJobObjectW, CreatePipe, CreateProcessAsUserW, DuplicateTokenEx, Dword, GetCurrentProcess,
-    GetExitCodeProcess, GetLastError, GetSecurityDescriptorSacl, Handle,
-    JobObjectExtendedLimitInformation, LocalFree, OpenProcessToken, ProcessInformation, Psid,
-    Pvoid, ResumeThread, SecurityAttributes, SetHandleInformation, SetInformationJobObject,
-    SetNamedSecurityInfoW, SetTokenInformation, SidAndAttributes, StartupInfoW, TerminateJobObject,
-    TokenMandatoryLabel, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    CREATE_UNICODE_ENVIRONMENT, FILE_SHARE_RW, GENERIC_READ, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, JOB_OBJECT_EXTENDED_LIMIT_INFO, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    LABEL_SECURITY_INFORMATION, MAXIMUM_ALLOWED, OPEN_EXISTING, SDDL_REVISION_1,
-    SECURITY_IMPERSONATION, SE_FILE_OBJECT, SE_GROUP_INTEGRITY, STARTF_USESTDHANDLES,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_INTEGRITY_LEVEL,
-    TOKEN_PRIMARY, TOKEN_QUERY, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    build_utf16_env_block, clear_integrity_label, make_pipe, open_nul_read, set_integrity_label,
+    wide_nul, AssignProcessToJobObject, Bool, ConvertStringSidToSidW, CreateJobObjectW,
+    CreateProcessAsUserW, DuplicateTokenEx, Dword, GetCurrentProcess, GetExitCodeProcess,
+    GetLastError, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, Handle,
+    JobObjectExtendedLimitInformation, LocalFree, OpenProcessToken, OwnedHandle,
+    ProcessInformation, Psid, ResumeThread, SetConsoleCtrlHandler, SetInformationJobObject,
+    SetTokenInformation, SidAndAttributes, StartupInfoW, TerminateJobObject, TokenMandatoryLabel,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, INFINITE, JOB_OBJECT_EXTENDED_LIMIT_INFO,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, MAXIMUM_ALLOWED, SECURITY_IMPERSONATION,
+    SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_INTEGRITY, STARTF_USESTDHANDLES, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_INTEGRITY_LEVEL, TOKEN_PRIMARY, TOKEN_QUERY,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use crate::{
     quote_windows_arg, strip_win_verbatim, IsolationTier, KernelProbe, KernelSandboxSpec,
     SandboxSysError,
 };
 
-struct OwnedHandle(Handle);
+extern "system" fn ignore_ctrl_c_in_wrapper(ctrl_type: Dword) -> Bool {
+    i32::from(ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT)
+}
 
-impl Drop for OwnedHandle {
+struct CtrlHandlerGuard;
+
+impl CtrlHandlerGuard {
+    fn install() -> Self {
+        // SAFETY: Registers a pure signal-safe Win32 console handler matching the ABI signature.
+        unsafe {
+            SetConsoleCtrlHandler(Some(ignore_ctrl_c_in_wrapper), 1);
+        }
+        Self
+    }
+}
+
+impl Drop for CtrlHandlerGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: `OwnedHandle` owns a valid Win32 kernel handle opened by this module.
-            unsafe {
-                CloseHandle(self.0);
-            }
+        // SAFETY: Removes the exact handler registered by `CtrlHandlerGuard::install`.
+        unsafe {
+            SetConsoleCtrlHandler(Some(ignore_ctrl_c_in_wrapper), 0);
         }
     }
 }
@@ -61,6 +71,7 @@ pub(crate) struct WindowsKernelChild {
     stdout: Option<File>,
     stderr: Option<File>,
     restore_medium: Vec<PathBuf>,
+    inherit_stdio: bool,
     exited_code: Option<i32>,
 }
 
@@ -107,6 +118,26 @@ impl WindowsKernelChild {
         }
     }
 
+    pub fn wait_blocking(&mut self) -> Result<i32, String> {
+        if let Some(code) = self.exited_code {
+            return Ok(code);
+        }
+        let _ctrl_guard = self.inherit_stdio.then(CtrlHandlerGuard::install);
+        // SAFETY: `self.process.0` is a valid Win32 process handle owned by `self`.
+        let wait = unsafe { WaitForSingleObject(self.process.0, INFINITE) };
+        if wait != WAIT_OBJECT_0 {
+            return Err(format!("WaitForSingleObject(INFINITE) failed: {wait}"));
+        }
+        let mut code: Dword = 0;
+        // SAFETY: `self.process.0` is signaled (exited); `code` is valid stack storage.
+        if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 {
+            return Err("GetExitCodeProcess failed".into());
+        }
+        let signed = code as i32;
+        self.exited_code = Some(signed);
+        Ok(signed)
+    }
+
     pub fn kill_tree(&mut self) {
         if !self.job.0.is_null() {
             // SAFETY: Terminating the Job Object atomically kills child + all descendants.
@@ -123,15 +154,16 @@ impl Drop for WindowsKernelChild {
         if self.exited_code.is_none() {
             self.kill_tree();
         }
-        for path in &self.restore_medium {
-            let _ = set_medium_integrity(path);
-        }
+        restore_default_labels(&self.restore_medium);
     }
 }
 
-/// Probes whether the current Windows process can derive a Low-IL token and Job Object.
+/// Probes whether the current Windows process can derive a lower-privilege Low-IL token.
 pub(crate) fn probe() -> KernelProbe {
-    match create_low_il_token().and_then(|_| create_kill_job()) {
+    match ensure_can_lower_integrity()
+        .and_then(|_| create_low_il_token())
+        .and_then(|_| create_kill_job())
+    {
         Ok(_) => KernelProbe {
             supported: true,
             tier: IsolationTier::KernelWindowsLowIl,
@@ -148,6 +180,7 @@ pub(crate) fn probe() -> KernelProbe {
 
 /// Spawns `spec` inside a Windows Low-IL token + Job Object with RAII SACL fencing.
 pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, SandboxSysError> {
+    ensure_can_lower_integrity().map_err(SandboxSysError::Unsupported)?;
     let resolved_exe = resolve_windows_exe(&spec.binary, &spec.env_pairs)?;
     let low_tok = create_low_il_token().map_err(SandboxSysError::SpawnFailed)?;
     let job = create_kill_job().map_err(SandboxSysError::SpawnFailed)?;
@@ -164,9 +197,7 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
             "S:(ML;;NW;;;LW)"
         };
         if let Err(e) = set_integrity_label(&p, sddl) {
-            for prev in &restore_medium {
-                let _ = set_medium_integrity(prev);
-            }
+            restore_default_labels(&restore_medium);
             return Err(SandboxSysError::SpawnFailed(e));
         }
         let is_ephemeral = spec.ephemeral_writable_paths.iter().any(|e| {
@@ -181,17 +212,23 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
     }
     for denied in &spec.denied_write_paths {
         let p = strip_win_verbatim(&fs::canonicalize(denied).unwrap_or_else(|_| denied.clone()));
-        if p.exists() {
-            let _ = set_medium_integrity(&p);
+        if p.exists() && set_medium_integrity(&p).is_ok() {
+            let is_ephemeral = spec.ephemeral_writable_paths.iter().any(|e| {
+                let ec = strip_win_verbatim(&fs::canonicalize(e).unwrap_or_else(|_| e.clone()));
+                let ps = p.to_string_lossy().to_ascii_lowercase();
+                let es = ec.to_string_lossy().to_ascii_lowercase();
+                ps == es || ps.starts_with(&format!("{es}\\"))
+            });
+            if !is_ephemeral && !restore_medium.contains(&p) {
+                restore_medium.push(p);
+            }
         }
     }
 
     match spawn_with_handles(spec, &resolved_exe, low_tok.0, job, restore_medium.clone()) {
         Ok(child) => Ok(child),
         Err(e) => {
-            for p in &restore_medium {
-                let _ = set_medium_integrity(p);
-            }
+            restore_default_labels(&restore_medium);
             Err(e)
         }
     }
@@ -204,21 +241,30 @@ fn spawn_with_handles(
     job: OwnedHandle,
     restore_medium: Vec<PathBuf>,
 ) -> Result<WindowsKernelChild, SandboxSysError> {
-    let (stdin_child, stdin_parent) = if spec.stdin_piped {
-        let (r, w) = make_pipe(false).map_err(SandboxSysError::SpawnFailed)?;
-        // SAFETY: `w` is a fresh pipe write handle exclusively owned by `File`.
-        let file = unsafe { File::from_raw_handle(w) };
-        (OwnedHandle(r), Some(file))
+    let (child_handles, stdin_parent, stdout_file, stderr_file) = if spec.inherit_stdio {
+        (None, None, None, None)
     } else {
-        (open_nul_read().map_err(SandboxSysError::SpawnFailed)?, None)
+        let (stdin_child, stdin_parent) = if spec.stdin_piped {
+            let (r, w) = make_pipe(false).map_err(SandboxSysError::SpawnFailed)?;
+            // SAFETY: `w` is a fresh pipe write handle exclusively owned by `File`.
+            let file = unsafe { File::from_raw_handle(w) };
+            (OwnedHandle(r), Some(file))
+        } else {
+            (open_nul_read().map_err(SandboxSysError::SpawnFailed)?, None)
+        };
+        let (out_r, out_w) = make_pipe(true).map_err(SandboxSysError::SpawnFailed)?;
+        let (err_r, err_w) = make_pipe(true).map_err(SandboxSysError::SpawnFailed)?;
+        // SAFETY: `out_r` is a fresh pipe read handle exclusively owned by `stdout_file`.
+        let stdout_file = unsafe { File::from_raw_handle(out_r) };
+        // SAFETY: `err_r` is a fresh pipe read handle exclusively owned by `stderr_file`.
+        let stderr_file = unsafe { File::from_raw_handle(err_r) };
+        (
+            Some((stdin_child, OwnedHandle(out_w), OwnedHandle(err_w))),
+            stdin_parent,
+            Some(stdout_file),
+            Some(stderr_file),
+        )
     };
-    let (out_r, out_w) = make_pipe(true).map_err(SandboxSysError::SpawnFailed)?;
-    let (err_r, err_w) = make_pipe(true).map_err(SandboxSysError::SpawnFailed)?;
-    let (out_w_guard, err_w_guard) = (OwnedHandle(out_w), OwnedHandle(err_w));
-    // SAFETY: `out_r` is a fresh pipe read handle exclusively owned by `stdout_file`.
-    let stdout_file = unsafe { File::from_raw_handle(out_r) };
-    // SAFETY: `err_r` is a fresh pipe read handle exclusively owned by `stderr_file`.
-    let stderr_file = unsafe { File::from_raw_handle(err_r) };
 
     let mut cmdline = quote_windows_arg(&exe.to_string_lossy());
     for a in &spec.args {
@@ -234,10 +280,14 @@ fn spawn_with_handles(
     unsafe {
         let mut si: StartupInfoW = core::mem::zeroed();
         si.cb = core::mem::size_of::<StartupInfoW>() as Dword;
-        si.dw_flags = STARTF_USESTDHANDLES;
-        si.h_std_input = stdin_child.0;
-        si.h_std_output = out_w_guard.0;
-        si.h_std_error = err_w_guard.0;
+        let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+        if let Some((ref in_h, ref out_h, ref err_h)) = child_handles {
+            si.dw_flags = STARTF_USESTDHANDLES;
+            si.h_std_input = in_h.0;
+            si.h_std_output = out_h.0;
+            si.h_std_error = err_h.0;
+            flags |= CREATE_NO_WINDOW;
+        }
 
         let mut pi: ProcessInformation = core::mem::zeroed();
         let ok = CreateProcessAsUserW(
@@ -247,15 +297,13 @@ fn spawn_with_handles(
             ptr::null_mut(),
             ptr::null_mut(),
             1,
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            flags,
             env_block.as_mut_ptr().cast(),
             cwd_w.as_ptr(),
             &si,
             &mut pi,
         );
-        drop(stdin_child);
-        drop(out_w_guard);
-        drop(err_w_guard);
+        drop(child_handles);
         if ok == 0 {
             return Err(SandboxSysError::SpawnFailed(format!(
                 "CreateProcessAsUserW('{}') failed: err={}",
@@ -279,11 +327,63 @@ fn spawn_with_handles(
             process: proc_h,
             job,
             stdin: stdin_parent,
-            stdout: Some(stdout_file),
-            stderr: Some(stderr_file),
+            stdout: stdout_file,
+            stderr: stderr_file,
             restore_medium,
+            inherit_stdio: spec.inherit_stdio,
             exited_code: None,
         })
+    }
+}
+
+fn ensure_can_lower_integrity() -> Result<(), String> {
+    // SAFETY: Standard read-only `GetTokenInformation(TokenIntegrityLevel)` query on current process.
+    unsafe {
+        let mut tok: Handle = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return Err(format!("OpenProcessToken(QUERY) err={}", GetLastError()));
+        }
+        let tok_g = OwnedHandle(tok);
+        let mut needed: Dword = 0;
+        let _ = GetTokenInformation(
+            tok_g.0,
+            TOKEN_INTEGRITY_LEVEL,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        if needed == 0 {
+            return Err(format!("GetTokenInformation size err={}", GetLastError()));
+        }
+        let mut aligned = vec![0u64; (needed as usize).div_ceil(8)];
+        let buf_bytes = (aligned.len() * 8) as Dword;
+        if GetTokenInformation(
+            tok_g.0,
+            TOKEN_INTEGRITY_LEVEL,
+            aligned.as_mut_ptr().cast(),
+            buf_bytes,
+            &mut needed,
+        ) == 0
+        {
+            return Err(format!("GetTokenInformation err={}", GetLastError()));
+        }
+        let tml = &*aligned.as_ptr().cast::<TokenMandatoryLabel>();
+        let count_ptr = GetSidSubAuthorityCount(tml.label.sid);
+        if count_ptr.is_null() || *count_ptr == 0 {
+            return Err("invalid integrity SID sub-authority count".into());
+        }
+        let rid_ptr = GetSidSubAuthority(tml.label.sid, (*count_ptr - 1) as Dword);
+        if rid_ptr.is_null() {
+            return Err("invalid integrity SID sub-authority".into());
+        }
+        let rid = *rid_ptr;
+        if rid < SECURITY_MANDATORY_MEDIUM_RID {
+            return Err(format!(
+                "host process already runs below Medium Integrity Level (RID=0x{rid:x}); \
+                 run from a normal Medium-IL terminal for nested write-fencing"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -361,6 +461,16 @@ fn create_kill_job() -> Result<OwnedHandle, String> {
     }
 }
 
+fn restore_default_labels(paths: &[PathBuf]) {
+    // Clear in reverse order (denied children first, then allowed parents) back to
+    // Windows' default unlabeled (= Medium-IL) state, falling back to explicit ME only if clear fails.
+    for path in paths.iter().rev() {
+        if clear_integrity_label(path).is_err() {
+            let _ = set_medium_integrity(path);
+        }
+    }
+}
+
 fn set_medium_integrity(path: &Path) -> Result<(), String> {
     let sddl = if path.is_dir() {
         "S:(ML;OICI;NW;;;ME)"
@@ -368,97 +478,6 @@ fn set_medium_integrity(path: &Path) -> Result<(), String> {
         "S:(ML;;NW;;;ME)"
     };
     set_integrity_label(path, sddl)
-}
-
-fn set_integrity_label(path: &Path, sddl: &str) -> Result<(), String> {
-    let sddl_w = wide_nul(OsStr::new(sddl));
-    let mut name_w = wide_nul(path.as_os_str());
-    let mut sd: Pvoid = ptr::null_mut();
-    let mut present: Bool = 0;
-    let mut sacl: Pvoid = ptr::null_mut();
-    let mut defaulted: Bool = 0;
-    // SAFETY: `sd` is freed via `LocalFree` on every path after `SetNamedSecurityInfoW`.
-    unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl_w.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            ptr::null_mut(),
-        ) == 0
-        {
-            return Err(format!("ConvertStringSD err={}", GetLastError()));
-        }
-        if GetSecurityDescriptorSacl(sd, &mut present, &mut sacl, &mut defaulted) == 0 {
-            LocalFree(sd);
-            return Err(format!("GetSecurityDescriptorSacl err={}", GetLastError()));
-        }
-        let status = SetNamedSecurityInfoW(
-            name_w.as_mut_ptr(),
-            SE_FILE_OBJECT,
-            LABEL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            sacl,
-        );
-        LocalFree(sd);
-        if status != 0 {
-            return Err(format!(
-                "SetNamedSecurityInfoW('{}') status={status}",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn make_pipe(parent_reads: bool) -> Result<(Handle, Handle), String> {
-    let sa = SecurityAttributes {
-        n_length: core::mem::size_of::<SecurityAttributes>() as Dword,
-        lp_security_descriptor: ptr::null_mut(),
-        b_inherit_handle: 1,
-    };
-    let (mut rd, mut wr): (Handle, Handle) = (ptr::null_mut(), ptr::null_mut());
-    // SAFETY: `CreatePipe` initializes both valid handles when returning non-zero.
-    unsafe {
-        if CreatePipe(&mut rd, &mut wr, &sa, 0) == 0 {
-            return Err(format!("CreatePipe err={}", GetLastError()));
-        }
-        let non_inherit = if parent_reads { rd } else { wr };
-        if SetHandleInformation(non_inherit, HANDLE_FLAG_INHERIT, 0) == 0 {
-            CloseHandle(rd);
-            CloseHandle(wr);
-            return Err(format!("SetHandleInformation err={}", GetLastError()));
-        }
-    }
-    Ok((rd, wr))
-}
-
-fn open_nul_read() -> Result<OwnedHandle, String> {
-    let sa = SecurityAttributes {
-        n_length: core::mem::size_of::<SecurityAttributes>() as Dword,
-        lp_security_descriptor: ptr::null_mut(),
-        b_inherit_handle: 1,
-    };
-    let nul_w = wide_nul(OsStr::new("NUL"));
-    // SAFETY: Opens Windows `NUL` device as an inheritable read-only handle for child stdin.
-    let h = unsafe {
-        CreateFileW(
-            nul_w.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_RW,
-            &sa,
-            OPEN_EXISTING,
-            0,
-            ptr::null_mut(),
-        )
-    };
-    if h == INVALID_HANDLE_VALUE || h.is_null() {
-        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code with no side effects.
-        let err = unsafe { GetLastError() };
-        return Err(format!("CreateFileW(NUL) err={err}"));
-    }
-    Ok(OwnedHandle(h))
 }
 
 fn resolve_windows_exe(
@@ -499,28 +518,4 @@ fn resolve_windows_exe(
         "executable '{}' not found on PATH",
         binary.display()
     )))
-}
-
-fn build_utf16_env_block(pairs: &[(String, String)]) -> Vec<u16> {
-    let mut sorted = pairs.to_vec();
-    sorted.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-    let mut block = Vec::new();
-    for (k, v) in sorted {
-        if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
-            continue;
-        }
-        block.extend(OsStr::new(&k).encode_wide());
-        block.push(b'=' as u16);
-        block.extend(OsStr::new(&v).encode_wide());
-        block.push(0);
-    }
-    if block.is_empty() {
-        block.push(0);
-    }
-    block.push(0);
-    block
-}
-
-fn wide_nul(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(core::iter::once(0)).collect()
 }
