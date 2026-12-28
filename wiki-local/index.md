@@ -63,6 +63,7 @@ flowchart TD
 | [versions/v0.3.0.md](versions/v0.3.0.md) | Phase 1A zero-dependency OS-native kernel write-fence sandbox (`2026-12-27`). |
 | [versions/v0.3.1.md](versions/v0.3.1.md) | Phase 2 CLI-only interactive `legatus wrap`, foreground TTY & nested Low-IL detection (`2026-12-27`). |
 | [versions/v0.3.2.md](versions/v0.3.2.md) | Windows SACL scoping fix & post-macOS hardening / Velum `0.3.7` sync (`2026-12-28`). |
+| [versions/v0.3.3.md](versions/v0.3.3.md) | Linux wrap project-root create/rename/delete fix (`2026-12-27`). |
 
 ---
 

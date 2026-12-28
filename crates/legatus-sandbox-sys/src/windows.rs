@@ -17,6 +17,7 @@ use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
+use crate::deny_placeholder::{materialize_missing_denied, remove_placeholders};
 use crate::policy_win::is_under_any_win_path;
 use crate::windows_abi::{
     build_utf16_env_block, clear_integrity_label, make_pipe, open_nul_read, set_integrity_label,
@@ -80,6 +81,7 @@ pub(crate) struct WindowsKernelChild {
     restore_medium: Vec<PathBuf>,
     inherit_stdio: bool,
     exited_code: Option<i32>,
+    placeholders: Vec<PathBuf>,
 }
 
 // SAFETY: Win32 process/job handles are kernel objects safe to move across threads.
@@ -162,6 +164,7 @@ impl Drop for WindowsKernelChild {
             self.kill_tree();
         }
         restore_default_labels(&self.restore_medium);
+        remove_placeholders(&self.placeholders);
     }
 }
 
@@ -191,6 +194,7 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
     let resolved_exe = resolve_windows_exe(&spec.binary, &spec.env_pairs)?;
     let low_tok = create_low_il_token().map_err(SandboxSysError::SpawnFailed)?;
     let job = create_kill_job().map_err(SandboxSysError::SpawnFailed)?;
+    let placeholders = materialize_missing_denied(&spec.denied_write_paths, &spec.writable_paths);
 
     let canonical_ephemeral: Vec<PathBuf> = spec
         .ephemeral_writable_paths
@@ -211,6 +215,7 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
         };
         if let Err(e) = set_integrity_label(&p, sddl) {
             restore_default_labels(&restore_medium);
+            remove_placeholders(&placeholders);
             return Err(SandboxSysError::SpawnFailed(e));
         }
         canonical_writable.push(p.clone());
@@ -227,6 +232,7 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
         }
         if let Err(e) = set_medium_integrity(&p) {
             restore_default_labels(&restore_medium);
+            remove_placeholders(&placeholders);
             return Err(SandboxSysError::SpawnFailed(format!(
                 "failed protecting denied path '{}' at Medium Integrity: {e}",
                 p.display()
@@ -237,10 +243,18 @@ pub(crate) fn spawn(spec: &KernelSandboxSpec) -> Result<WindowsKernelChild, Sand
         }
     }
 
-    match spawn_with_handles(spec, &resolved_exe, low_tok.0, job, restore_medium.clone()) {
+    match spawn_with_handles(
+        spec,
+        &resolved_exe,
+        low_tok.0,
+        job,
+        restore_medium.clone(),
+        placeholders.clone(),
+    ) {
         Ok(child) => Ok(child),
         Err(e) => {
             restore_default_labels(&restore_medium);
+            remove_placeholders(&placeholders);
             Err(e)
         }
     }
@@ -252,6 +266,7 @@ fn spawn_with_handles(
     low_tok: Handle,
     job: OwnedHandle,
     restore_medium: Vec<PathBuf>,
+    placeholders: Vec<PathBuf>,
 ) -> Result<WindowsKernelChild, SandboxSysError> {
     let (child_handles, stdin_parent, stdout_file, stderr_file) = if spec.inherit_stdio {
         (None, None, None, None)
@@ -344,6 +359,7 @@ fn spawn_with_handles(
             restore_medium,
             inherit_stdio: spec.inherit_stdio,
             exited_code: None,
+            placeholders,
         })
     }
 }

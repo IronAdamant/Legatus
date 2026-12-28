@@ -47,3 +47,27 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --workspace --release --locked
+
+  linux-userns-mounts:
+    name: Build & Test (ubuntu-latest, userns mounts)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Allow Linux user-namespace mounts
+        run: |
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if sysctl kernel.unprivileged_userns_clone >/dev/null 2>&1; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+
+      - name: Install Rust 1.83.0 toolchain
+        uses: dtolnay/rust-toolchain@1.83.0
+
+      - name: Test Linux namespace deny-mount path
+        env:
+          LEGATUS_REQUIRE_LINUX_ROOT_WRITE: "1"
+        run: cargo test --workspace --locked
